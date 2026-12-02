@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Offline contract tests for the WeChat ClawBot bridge.
+
+No network. Copies the scripts under test into a temp directory and
+stubs bridge.py send with controllable exit codes.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPTS = [
+    "prepare_reply.py",
+    "send_replies.py",
+    "linger_watch.py",
+    "touch_processing.py",
+    "mark_worker_started.py",
+    "bridge_config.json",
+]
+
+
+def write(path, data):
+    path = Path(path)
+    if isinstance(data, (dict, list)):
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    else:
+        path.write_text(data, encoding="utf-8")
+
+
+def load(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def append_jsonl(path, obj):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+STUB_BRIDGE = r'''
+#!/usr/bin/env python3
+import json, os, sys
+# Exit code is taken from $BRIDGE_SEND_RC (default 0).
+# Records each invocation in send_calls.jsonl in this directory.
+rc = int(os.environ.get("BRIDGE_SEND_RC", "0"))
+rec = {"argv": sys.argv[1:], "rc": rc}
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "send_calls.jsonl"), "a") as f:
+    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+sys.exit(rc)
+'''
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bridge-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name in SCRIPTS:
+            shutil.copy(REPO / name, self.tmp / name)
+        (self.tmp / "bridge.py").write_text(STUB_BRIDGE, encoding="utf-8")
+        os.chmod(self.tmp / "bridge.py", 0o755)
+
+    def run_py(self, script, *args, env=None, timeout=10):
+        cmd = [sys.executable, str(self.tmp / script), *args]
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+        proc = subprocess.run(
+            cmd, cwd=self.tmp, capture_output=True, text=True,
+            timeout=timeout, env=run_env)
+        return proc
+
+    def out_json(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        line = proc.stdout.strip().splitlines()[-1]
+        return json.loads(line)
+
+    def seed_message(self, mid="m1", text="hello",
+                     user="u1", token="tok1"):
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": mid,
+            "from_user_id": user,
+            "context_token": token,
+            "text": text,
+            "ts": int(time.time()),
+        })
+
+    # ----- linger_watch -------------------------------------------------
+    def test_linger_reports_existing_unprocessed_immediately(self):
+        """The 08:56 miss: a follow-up already in inbox at start must be
+        found at once, not hidden as 'already known'."""
+        self.seed_message("old")
+        write(self.tmp / "processed.json", ["old"])
+        self.seed_message("arrived-during-compose")
+        t0 = time.time()
+        proc = self.run_py("linger_watch.py", "5", "0.05")
+        elapsed = time.time() - t0
+        data = self.out_json(proc)
+        self.assertEqual(data["found_new_unprocessed"],
+                         ["arrived-during-compose"])
+        self.assertLess(elapsed, 1.0)
+        self.assertLess(data["elapsed_s"], 1.0)
+
+    def test_linger_ignores_already_processed(self):
+        self.seed_message("done")
+        write(self.tmp / "processed.json", ["done"])
+        proc = self.run_py("linger_watch.py", "0.3", "0.05")
+        data = self.out_json(proc)
+        self.assertEqual(data["found_new_unprocessed"], [])
+        self.assertGreaterEqual(data["elapsed_s"], 0.3)
+
+    def test_linger_detects_message_arriving_mid_wait(self):
+        write(self.tmp / "processed.json", [])
+        # Start the watcher, then drop a message in after a short delay.
+        proc = subprocess.Popen(
+            [sys.executable, str(self.tmp / "linger_watch.py"), "4", "0.05"],
+            cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True)
+        time.sleep(0.2)
+        self.seed_message("late")
+        stdout, stderr = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0, stderr)
+        data = json.loads(stdout.strip().splitlines()[-1])
+        self.assertEqual(data["found_new_unprocessed"], ["late"])
+        self.assertLess(data["elapsed_s"], 3.0)
+
+    def test_linger_stringifies_numeric_processed_ids(self):
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": "7", "from_user_id": "u",
+            "context_token": "t", "text": "x", "ts": 1,
+        })
+        write(self.tmp / "processed.json", [7])  # number, not str
+        proc = self.run_py("linger_watch.py", "0.2", "0.05")
+        data = self.out_json(proc)
+        self.assertEqual(data["found_new_unprocessed"], [])
+
+    # ----- prepare_reply ------------------------------------------------
+    def test_prepare_added_first_run_and_empty_rerun(self):
+        self.seed_message("n1")
+        first = self.out_json(self.run_py("prepare_reply.py"))
+        self.assertEqual(first["added"], ["n1"])
+        self.assertEqual(first["message_ids"], ["n1"])
+        self.assertEqual(first["count"], 1)
+        second = self.out_json(self.run_py("prepare_reply.py"))
+        self.assertEqual(second["added"], [])
+        self.assertEqual(second["message_ids"], ["n1"])
+
+    def test_prepare_drops_processed_and_refreshes_stale(self):
+        self.seed_message("keep")
+        self.seed_message("done")
+        write(self.tmp / "to_reply.json", [
+            {"message_id": "keep", "from_user_id": "u1",
+             "context_token": "tok1", "text": "hello"},
+            {"message_id": "done", "from_user_id": "u1",
+             "context_token": "tok1", "text": "hello"},
+        ])
+        write(self.tmp / "processed.json", ["done"])
+        write(self.tmp / "processing.json",
+              {"keep": int(time.time()) - 1000, "done": int(time.time())})
+        before = int(time.time())
+        data = self.out_json(self.run_py("prepare_reply.py"))
+        self.assertEqual(data["message_ids"], ["keep"])
+        self.assertEqual(data["added"], [])
+        processing = load(self.tmp / "processing.json")
+        self.assertGreaterEqual(processing["keep"], before)
+        self.assertNotIn("done", data["message_ids"])
+
+    def test_prepare_reads_stale_secs_from_config(self):
+        # A 30 s old mark is stale if stale_secs=10, fresh if 240.
+        self.seed_message("s1")
+        write(self.tmp / "to_reply.json", [
+            {"message_id": "s1", "from_user_id": "u1",
+             "context_token": "tok1", "text": "hello"},
+        ])
+        write(self.tmp / "processing.json", {"s1": int(time.time()) - 30})
+        write(self.tmp / "bridge_config.json",
+              {"stale_secs": 10, "worker_touch_secs": 60,
+               "serve_heartbeat_secs": 60})
+        before = int(time.time())
+        self.out_json(self.run_py("prepare_reply.py"))
+        processing = load(self.tmp / "processing.json")
+        self.assertGreaterEqual(processing["s1"], before)
+
+    # ----- touch_processing --------------------------------------------
+    def test_touch_refreshes_existing_only(self):
+        write(self.tmp / "processing.json", {"m1": 1})
+        data = self.out_json(self.run_py("touch_processing.py", "m1", "ghost"))
+        self.assertEqual(data["touched"], ["m1"])
+        self.assertEqual(data["unknown"], ["ghost"])
+        processing = load(self.tmp / "processing.json")
+        self.assertEqual(set(processing), {"m1"})
+        self.assertGreater(processing["m1"], 1)
+        self.assertNotIn("ghost", processing)
+
+    def test_touch_missing_file_is_unknown_exit_0(self):
+        data = self.out_json(self.run_py("touch_processing.py", "m1"))
+        self.assertEqual(data["touched"], [])
+        self.assertEqual(data["unknown"], ["m1"])
+        self.assertFalse((self.tmp / "processing.json").exists())
+
+    def test_touch_no_args(self):
+        data = self.out_json(self.run_py("touch_processing.py"))
+        self.assertEqual(data["touched"], [])
+        self.assertEqual(data["unknown"], [])
+
+    # ----- mark_worker_started -----------------------------------------
+    def test_mark_worker_started_appends(self):
+        data = self.out_json(self.run_py("mark_worker_started.py", "m1", "m1"))
+        self.assertEqual(data["event"], "started")
+        self.assertEqual(data["message_ids"], ["m1"])
+        lines = (self.tmp / "worker_times.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["message_ids"], ["m1"])
+
+    # ----- send_replies -------------------------------------------------
+    def _prep_final(self, mid="m1", kind=None, text="hi"):
+        self.seed_message(mid)
+        self.out_json(self.run_py("prepare_reply.py"))
+        rec = {"message_id": mid, "text": text}
+        if kind:
+            rec["kind"] = kind
+        append_jsonl(self.tmp / "replies.jsonl", rec)
+
+    def test_ack_does_not_mark_processed(self):
+        self._prep_final("a1", kind="ack", text="已收到指令，正在唤醒 Muse。")
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["ack_sent"], ["a1"])
+        self.assertEqual(data["sent"], [])
+        self.assertNotIn("a1", load(self.tmp / "processed.json", []))
+        # to_reply and processing stay
+        self.assertTrue(any(e["message_id"] == "a1"
+                            for e in load(self.tmp / "to_reply.json")))
+        self.assertIn("a1", load(self.tmp / "processing.json"))
+        self.assertIn("a1", load(self.tmp / "acked.json"))
+
+    def test_status_does_not_mark_processed(self):
+        self._prep_final("s1", kind="status", text="Muse 已启动，正在执行。")
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["ack_sent"], ["s1"])
+        self.assertNotIn("s1", load(self.tmp / "processed.json", []))
+        self.assertIn("s1", load(self.tmp / "processing.json"))
+
+    def test_final_marks_processed_and_clears_task(self):
+        self._prep_final("f1", text="结果在这里")
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["sent"], ["f1"])
+        self.assertIn("f1", load(self.tmp / "processed.json"))
+        self.assertNotIn("f1", load(self.tmp / "processing.json", {}))
+        self.assertEqual(load(self.tmp / "to_reply.json"), [])
+
+    def test_brief_then_result_is_dropped_as_duplicate(self):
+        """Reproduces the swallowed long-task result: a kind-less
+        interim line marks processed, the real result is skipped."""
+        self._prep_final("L1", text="收到，我开始做了，稍后给结果。")
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["sent"], ["L1"])
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "L1", "text": "真正的完整结果"})
+        data2 = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data2["sent"], [])
+        self.assertEqual(data2["skipped"], ["L1"])
+
+    def test_status_then_final_delivers_result(self):
+        self._prep_final("L2", kind="status", text="正在写报告")
+        self.out_json(self.run_py("send_replies.py"))
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "L2", "text": "报告正文"})
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["sent"], ["L2"])
+        self.assertIn("L2", load(self.tmp / "processed.json"))
+
+    def test_failed_ack_is_requeued(self):
+        self._prep_final("a2", kind="ack", text="已收到指令，正在唤醒 Muse。")
+        data = self.out_json(self.run_py("send_replies.py",
+                                         env={"BRIDGE_SEND_RC": "2"}))
+        self.assertEqual(data["ack_failed"], ["a2"])
+        lines = (self.tmp / "replies.jsonl").read_text().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        self.assertEqual(rec["kind"], "ack")
+        self.assertEqual(rec["message_id"], "a2")
+        self.assertNotIn("a2", load(self.tmp / "acked.json", []))
+
+    def test_unknown_delivery_ack_recorded_not_requeued(self):
+        self._prep_final("a3", kind="ack", text="已收到指令，正在唤醒 Muse。")
+        data = self.out_json(self.run_py("send_replies.py",
+                                         env={"BRIDGE_SEND_RC": "3"}))
+        self.assertEqual(data["ack_sent"], ["a3"])
+        self.assertFalse((self.tmp / "replies.jsonl").read_text().strip()
+                         if (self.tmp / "replies.jsonl").exists() else False)
+        self.assertIn("a3", load(self.tmp / "acked.json"))
+        self.assertNotIn("a3", load(self.tmp / "processed.json", []))
+
+    def test_late_ack_skipped_when_already_processed(self):
+        self.seed_message("p1")
+        write(self.tmp / "processed.json", ["p1"])
+        append_jsonl(self.tmp / "replies.jsonl", {
+            "message_id": "p1", "kind": "ack",
+            "text": "已收到指令，正在唤醒 Muse。",
+        })
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["skipped"], ["p1"])
+        self.assertEqual(data["ack_sent"], [])
+
+    def test_duplicate_ack_only_sends_once(self):
+        self._prep_final("a4", kind="ack", text="已收到指令，正在唤醒 Muse。")
+        self.out_json(self.run_py("send_replies.py"))
+        append_jsonl(self.tmp / "replies.jsonl", {
+            "message_id": "a4", "kind": "ack",
+            "text": "已收到指令，正在唤醒 Muse。",
+        })
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["ack_sent"], [])
+        self.assertEqual(data["skipped"], ["a4"])
+
+    def test_concurrent_final_sends_once(self):
+        self.seed_message("c1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "c1", "text": "one"})
+        # Two claims of the same file snapshot: copy replies, run twice
+        # almost together. The claim lock should let only one send.
+        # Easier and still valid: first run claims and empties replies;
+        # a second run started after claim should see an empty file.
+        p1 = subprocess.Popen(
+            [sys.executable, str(self.tmp / "send_replies.py")],
+            cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True)
+        p2 = subprocess.Popen(
+            [sys.executable, str(self.tmp / "send_replies.py")],
+            cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True)
+        out1, err1 = p1.communicate(timeout=10)
+        out2, err2 = p2.communicate(timeout=10)
+        self.assertEqual(p1.returncode, 0, err1)
+        self.assertEqual(p2.returncode, 0, err2)
+        d1 = json.loads(out1.strip().splitlines()[-1])
+        d2 = json.loads(out2.strip().splitlines()[-1])
+        sent = d1.get("sent", []) + d2.get("sent", [])
+        self.assertEqual(sent.count("c1"), 1)
+        calls = Path(self.tmp / "send_calls.jsonl").read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+
+
+class CompileTest(unittest.TestCase):
+    def test_all_scripts_compile(self):
+        files = [
+            "bridge.py", "prepare_reply.py", "send_replies.py",
+            "linger_watch.py", "touch_processing.py",
+            "mark_worker_started.py", "make_qr.py",
+        ]
+        for name in files:
+            proc = subprocess.run(
+                [sys.executable, "-m", "py_compile", str(REPO / name)],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, "%s: %s" % (name, proc.stderr))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

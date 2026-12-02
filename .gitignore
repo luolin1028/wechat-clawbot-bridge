@@ -11,6 +11,7 @@ replies.jsonl
 sending.json
 inbox.jsonl
 acked.json
+worker_times.jsonl
 serve.log
 send.log
 bridge.log

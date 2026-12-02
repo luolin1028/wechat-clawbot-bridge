@@ -66,9 +66,9 @@ fi
 # instead of waiting out the old 600 s throttle (which blocked rescue for
 # up to 10 minutes; the 120 s/600 s contradiction noted in README).
 # prepare_reply.py refreshes the in-progress mark before the wake, so a
-# healthy rescue is followed by 120 s of silence (ids that are fresh in
+# healthy rescue is followed by one stale window of silence (ids that are fresh in
 # processing.json are already excluded from "unprocessed" above). The
-# 120 s floor below is only a safety net for a failing prepare: never
+# STALE_SECS floor below is only a safety net for a failing prepare: never
 # wake twice for the same unchanged set within one stale window.
 state="$(hook_state_get)"
 last_ids="$(printf '%s' "$state" | jq -c '.last_ids // []')"
@@ -146,6 +146,10 @@ fi
 # if [[ -n "${to_id:-}" && -n "${to_ctx:-}" ]]; then
 #   (python3 "$BRIDGE_DIR/bridge.py" typing --to "$to_id" --context "$to_ctx" start >/dev/null 2>&1 &)
 # fi
+
+# Best-effort wake timestamp. The worker's first action appends a matching
+# "started" event via mark_worker_started.py; the gap is runtime launch cost.
+jq -cn --argjson ids "$unprocessed" --argjson ts "$now"   '{event:"wake",message_ids:$ids,ts:$ts}' >> "$BRIDGE_DIR/worker_times.jsonl" 2>/dev/null || true
 
 hook_state_set "$(jq -cn --argjson ids "$unprocessed" --argjson ts "$now" '{last_ids:$ids,last_ts:$ts}')"
 wake "new wechat messages" "$(jq -cn --argjson ids "$unprocessed" --argjson n "$count" '{count:$n,message_ids:$ids}')"

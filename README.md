@@ -9,7 +9,8 @@
 ## 现在能跑通什么
 
 - `bridge.py serve` 长轮询收微信消息，写入 `inbox.jsonl`
-- Hook 每 10 秒检查未回消息，唤醒 Muse worker 回复
+- Hook 每 5 秒检查未回消息，新消息立即发「已收到」确认（`kind=ack`，不标已处理），再唤醒 Muse worker
+- 长任务用 `kind=status` 报真实进度；worker 每约 60 秒刷新 `processing` 心跳，避免被当成死掉而救援抢占
 - worker 回完 linger（闲 300 秒 / 总共 10 分钟），跟进消息走热路径
 - 发文字、发图/文件/视频（getuploadurl + AES-128-ECB + CDN 上传）
 - 防重复发送：跨进程 `sending.json` 认领 + 发送出口 0/2/3 契约（0 已发、2 确定未发可重试、3 送达未知不重试）
@@ -19,7 +20,7 @@
 
 ```
 微信用户 → ilink 服务器 → bridge.py serve → inbox.jsonl
-    → hook（10s 轮询）→ prepare_reply.py → to_reply.json
+    → hook（5s 轮询）→ prepare_reply.py → to_reply.json
     → wake → Muse Worker → replies.jsonl → send_replies.py
     → bridge.py send → ilink 服务器 → 微信用户
 ```
@@ -33,6 +34,9 @@
 - `fix/long-task-result-and-rescue`：在其之上修长任务结果被吞、长任务被救援抢占、
   取证粒度不足、三处超时常量漂移。方案与验证见
   [docs/plan-fix-long-task-result.md](docs/plan-fix-long-task-result.md)。
+- `fix/documented-problems-solution`（基于上一支，**当前完整方案**）：修好 linger 漏接、
+  看门狗抑唤 600→180、worker 启动打点、serve 暂停期间心跳，并附离线测试与书面结论。
+  见 [docs/SOLUTION.md](docs/SOLUTION.md)。`main` 尚未合并这些改动。
 
 ## 快速开始
 
@@ -60,25 +64,29 @@ python3 bridge.py serve        # 长轮询收消息
 
 ## 瓶颈（按影响排序，都有证据）
 
-1. **Worker 冷启动 / 首轮**：唤醒→发出 19–108s，占总耗时 73–92%。同一时段可 12s 可 108s。慢在运行时拉起 worker 那一段，桥代码里没有对应的耗时点——不是发图、typing、提示词或发送的问题（三方复核一致）。
-2. **微信 → 服务器 12–50s**：服务端，动不了。用户从点发送到看到任何反馈，下限就是这段加处理时间。
-3. **Hook 轮询 10s**：inbox→唤醒 7–10s。改 5s 可省约 5s（轮询下限就是 5s）。
-4. **serve 频繁死亡**：17 次（12-01 7 次，12-02 10 次），12-02 上午加速到 20–40 分钟一次。死亡前最后一条日志基本都是 `getUpdates error: Remote end closed connection`，但这个错误本身会被捕获重试、不能致死；死因在“消息处理段未捕获异常”和“外部 SIGKILL”之间还区分不了——因为重启命令用 `>` 覆盖写日志，崩溃现场每次都被盖掉。
-5. **Hook 自身的设计矛盾**：`processing.json` 120 秒算过期应救援唤醒，但 hook 对同一批消息 600 秒内不重复唤醒，消息卡死时救援实际最多等 10 分钟。
+1. **Worker 冷启动 / 首轮**（仍在）：唤醒→发出 19–108s，占总耗时 73–92%。同一时段可 12s 可 108s。慢在运行时拉起 worker，不是发图、typing、提示词或发送的问题。本分支已加上 `worker_times.jsonl` 打点（wake / started），用来拆「唤醒→启动」和「启动→发出」，但单靠桥代码降不了这段时间。
+2. **微信 → 服务器 12–50s**（仍在，服务端，动不了）。用户从点发送到看到任何反馈，下限就是这段加处理时间。即时确认只能让“系统是否收到”变清楚，不能把绝对等待压到 12 秒以内。
+3. **Hook 轮询**：**已改为 5s**（轮询下限就是 5s）。
+4. **serve 频繁死亡**（死因未定）：17 次（12-01 7 次，12-02 10 次），12-02 上午加速到 20–40 分钟一次。错误 `getUpdates error: Remote end closed connection` 会被捕获重试、不能单独致死。日志已改为追加写，并有 PID、60s 心跳（含 RSS 与 cgroup OOM 计数）、未捕获异常 traceback、退出码；部署观察 24–48 小时并结合 `dmesg` 才能定性。
+5. **Hook 抑唤矛盾**：**已修复**。过期任务立即救援；新鲜窗口与防抖都读 `bridge_config.json` 的 `stale_secs`（默认 240，需配 worker 心跳）。
 
 另外一个已证伪的方向：**inotify 帮不上唤醒**。`wake()` 只是 hook 脚本打印的一行结果，只有轮询 tick 能触发，常驻监听进程自己唤不醒 worker。
 
-## 待解决问题（欢迎来帮忙）
+## 待解决问题
 
-- [ ] **即时确认**（最高优先级）：消息落盘后尽快发“已收到指令，正在唤醒 Muse。”。难点：确认必须走 `send_replies.py`，但它现在发完就把消息标已处理——要加一种“非终态消息”类型，确认发了不标已处理。方案在 [docs/remodel-plan.md](docs/remodel-plan.md) 第四节。
-- [ ] **Hook 5 秒 + 抑唤修复**：`poll_interval_secs` 10→5；抑唤只在“消息集相同且全部新鲜”时生效。
-- [ ] **Linger 延长测试**：闲 30 分钟 / 总 60 分钟。注意必须同时改两个数，只改总时长没用；另有一次 linger 漏接（08:56 跟进花了 68 秒）尚未破案。
-- [ ] **serve 死因定性**：先加仪表（日志追加写、未捕获异常记 traceback、记 PID、每小时心跳含内存），观察 24–48 小时再定是代码异常还是外部 kill。
-- [ ] **Worker 冷启动拆解**：worker 首动作写时间戳，把“唤醒→发出”拆成“唤醒→启动”和“启动→发出”两段；再测极简上下文 worker 对照、常驻 worker 寿命。
-- [ ] **状态汇报**：已收到、已启动、正在执行、进度、完成、失败原因——只报真实状态，不编造进度，不刷屏。
-- [ ] **隔夜第一条**：只有常驻 worker 能解决，linger 60 分钟覆盖不了隔夜 8 小时。
+逐项结论、根因和验证步骤见 [docs/SOLUTION.md](docs/SOLUTION.md)。
 
-完整方案、改动位置（精确到行）、每项风险与回滚，见 [docs/remodel-plan.md](docs/remodel-plan.md)。
+- [x] **即时确认**：消息新入队后发「已收到指令，正在唤醒 Muse。」（`kind=ack`，不标 processed）。
+- [x] **Hook 5 秒 + 抑唤修复**：`poll_interval_secs=5`；过期立即救援。
+- [x] **状态汇报**：长任务走 `kind=status`，终态只发一次；禁止把「我在做」写成无 kind 的终态（否则真结果会被去重丢掉）。
+- [x] **Linger 漏接（08:56）**：`linger_watch.py` 不再把启动时已在 inbox 的未处理消息当成已知。
+- [x] **Worker 启动打点**：hook 写 `wake`，worker 首动作写 `started`。
+- [ ] **Linger 延长测试**：闲 30 分钟 / 总 60 分钟。漏接已修，只改 prompt 里两个数字即可（必须同时改）；会不会被运行时杀掉仍需你确认后再改。
+- [ ] **serve 死因定性**：仪表已就绪，需在运行机上观察 24–48 小时并看 `dmesg` / 退出信号。
+- [ ] **Worker 冷启动本身**：打点已有；极简上下文对照和常驻寿命必须在真实运行时测。桥代码降不了 19–108s。
+- [ ] **隔夜第一条**：只有常驻 worker 能覆盖隔夜 8 小时，linger 60 分钟不够。需先测常驻寿命再立项。
+
+完整方案、改动位置、风险与回滚，见 [docs/remodel-plan.md](docs/remodel-plan.md)。离线测试：`python3 tests/test_contract.py`。
 
 ## 约束（帮这个项目请先读）
 

@@ -302,6 +302,7 @@ def cmd_serve(args):
     auth = load_auth()
     if not auth:
         log("not logged in; run bridge.py login first")
+        log("exiting; code=1")
         return 1
     base = auth.get("baseurl") or DEFAULT_BASE
     token = auth["bot_token"]
@@ -335,7 +336,15 @@ def cmd_serve(args):
         ret = resp.get("ret", 0)
         if ret == -14 or resp.get("errcode") == -14:
             log("ret -14: one-hour session pause; sleeping 3600s")
-            time.sleep(3600)
+            # Sleep in heartbeat-sized slices so a one-hour pause cannot
+            # be read as a silent crash in the serve log.
+            pause_end = time.time() + 3600
+            while not stop_requested and time.time() < pause_end:
+                slice_s = min(hb_secs, pause_end - time.time())
+                if slice_s <= 0:
+                    break
+                time.sleep(slice_s)
+                last_heartbeat = _beat_if_due(last_heartbeat, hb_secs)
             continue
         if ret != 0:
             # Exponential backoff (was: fixed 5 s sleep, hammering the
@@ -386,6 +395,7 @@ def cmd_serve(args):
     except Exception:
         pass
     log("serve stopped; pid=%d" % os.getpid())
+    log("exiting; code=0")
     return 0
 
 

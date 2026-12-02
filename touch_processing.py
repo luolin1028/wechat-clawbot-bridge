@@ -49,9 +49,12 @@ def main(argv):
             processing = {}
         if not isinstance(processing, dict):
             processing = {}
+        # Normalize keys to str so "123" and 123 cannot drift.
+        processing = {str(k): v for k, v in processing.items()}
         # Only refresh marks that exist. Creating one here would tell the
         # hook a worker owns a message that nobody dispatched.
         for mid in ids:
+            mid = str(mid)
             if mid in processing:
                 processing[mid] = now
                 touched.append(mid)

@@ -127,9 +127,9 @@ def main():
                 except ValueError:
                     continue
                 mid = e.get("message_id")
-                if mid and mid not in lookup:
-                    lookup[mid] = (e.get("from_user_id", ""),
-                                   e.get("context_token", ""))
+                if mid and str(mid) not in lookup:
+                    lookup[str(mid)] = (e.get("from_user_id", ""),
+                                        e.get("context_token", ""))
     except FileNotFoundError:
         pass
 
@@ -262,6 +262,7 @@ def main():
         processing = load_json(PROCESSING, {})
         if not isinstance(processing, dict):
             processing = {}
+        processing = {str(k): v for k, v in processing.items()}
         for mid in sent + unknown:
             if mid not in processed_set:
                 processed.append(mid)

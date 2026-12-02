@@ -77,10 +77,11 @@ def main():
         processed = load_json(PROCESSED, [])
         if not isinstance(processed, list):
             processed = []
-        processed_set = set(processed)
+        processed_set = set(str(x) for x in processed)
         processing = load_json(PROCESSING, {})
         if not isinstance(processing, dict):
             processing = {}
+        processing = {str(k): v for k, v in processing.items()}
         now = int(time.time())
         fresh = {k for k, v in processing.items()
                  if isinstance(v, int) and v > now - STALE_SECS}
@@ -100,7 +101,7 @@ def main():
             pass
         by_id = {}
         for entry in inbox:
-            mid = entry.get("message_id")
+            mid = str(entry.get("message_id") or "")
             if mid and mid not in by_id:
                 by_id[mid] = entry
 
@@ -113,7 +114,7 @@ def main():
         for e in existing:
             if not isinstance(e, dict):
                 continue
-            mid = e.get("message_id")
+            mid = str(e.get("message_id") or "")
             if not mid or mid in merged_ids:
                 continue
             if mid in processed_set:
@@ -123,14 +124,15 @@ def main():
             # A pending task that is not fresh in processing.json means the
             # worker that owned it died. Keep the task (never wipe) and
             # refresh its in-progress timestamp so the hook does not wake a
-            # rescue worker on every tick after this one; the 120 s window
-            # then applies to the new worker.
+            # rescue worker on every tick after this one; the stale_secs
+            # window then applies to the new worker.
             if mid not in fresh:
                 processing[mid] = now
 
         # Add newly discovered unprocessed messages.
         added = []
         for mid, entry in by_id.items():
+            mid = str(mid)
             if mid in processed_set or mid in fresh or mid in merged_ids:
                 continue
             merged.append({
@@ -146,11 +148,12 @@ def main():
         # Self-heal: freshly in-progress but missing from to_reply
         # (task lost) -> re-create the task from inbox.
         for mid, ts in list(processing.items()):
+            mid = str(mid)
             if mid in processed_set or mid in merged_ids:
                 continue
             if not isinstance(ts, int) or ts <= now - STALE_SECS:
                 continue
-            entry = by_id.get(mid)
+            entry = by_id.get(mid) or by_id.get(str(mid))
             if not entry:
                 continue
             merged.append({
