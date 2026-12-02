@@ -125,7 +125,7 @@ hook 往 `replies.jsonl` 追加 ack 时不持锁，而 `send_replies.py` 是在 
 
 ### 已跑（桩环境，不联网）
 
-发送层 20 项、`prepare_reply` 6 项、hook 端到端 12 项，全部通过，覆盖：
+发送层 20 项、`prepare_reply` 6 项全部通过，覆盖：hook 端到端 12 项是在桩 HATCH_HOOK_RUNTIME 下手工跑过的场景（新消息唤醒并发出 1 条 ack、新鲜 processing 不重复唤醒、同集合 4 分钟内防抖、过期触发救援、救援不重复 ack、两条消息合并成一条 ack），验证脚本未入库——仓库 `tests/` 目前只有 `tests/test_contract.py`。
 
 - ack 成功不标 processed、不删 to_reply、记入 `acked.json`
 - ack 确定失败重排、送达未知不重排
