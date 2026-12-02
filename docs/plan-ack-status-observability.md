@@ -2,6 +2,8 @@
 
 分支：`feat/ack-status-observability`（主线 `main` 不动）。
 
+注：本方案初稿的 120s 救援节奏与 3600s serve 心跳，已被后续分支改为 `stale_secs=240` 与 `serve_heartbeat_secs=60`（见 `docs/SOLUTION.md` 与 `bridge_config.json`），以 SOLUTION.md 为准。
+
 本次只做五件事：
 
 1. 即时确认（`kind=ack`，不标 processed）
