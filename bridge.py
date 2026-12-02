@@ -54,9 +54,22 @@ CHANNEL_VERSION = "2.4.8"
 CLIENT_VERSION = (2 << 16) | (4 << 8) | 8  # 2.4.8 -> 132104
 BOT_AGENT = "Muse/1.0"
 
-# Serve writes one heartbeat line this often so an OOM/runtime kill can
-# be told apart from an uncaught exception in the message loop.
-HEARTBEAT_SECS = 3600
+# Serve writes a heartbeat line this often (default 60 s, from
+# bridge_config.json). The old 3600 s was useless: serve was dying every
+# 20-40 minutes on 2026-12-02 morning, so an hourly beat almost never fired
+# and could not separate an OOM kill from an uncaught exception.
+CONFIG_FILE = os.path.join(BASE_DIR, "bridge_config.json")
+DEFAULT_HEARTBEAT_SECS = 60
+
+
+def _cfg_int(key, default):
+    """Read a positive int from bridge_config.json, falling back quietly."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            val = int(json.load(f).get(key, default))
+        return val if val > 0 else default
+    except (OSError, ValueError, TypeError, AttributeError):
+        return default
 
 stop_requested = False
 
@@ -81,9 +94,40 @@ def _rss_kb():
         return None
 
 
+def _cgroup_oom_kills():
+    """Cumulative OOM-kill count for this cgroup, or None when unreadable.
+
+    A kernel OOM kill is a SIGKILL: it leaves no traceback anywhere. This
+    counter (together with dmesg) is what actually tells it apart from an
+    exception, which is why the heartbeat records it.
+    """
+    for path in ("/sys/fs/cgroup/memory.events",
+                 "/sys/fs/cgroup/memory/memory.oom_control"):
+        try:
+            with open(path) as f:
+                for line in f:
+                    key, _, val = line.partition(" ")
+                    if key in ("oom_kill", "oom_kill_total"):
+                        return int(val.strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def log_heartbeat():
     rss = _rss_kb()
-    log("heartbeat pid=%d rss_kb=%s" % (os.getpid(), "n/a" if rss is None else rss))
+    oom = _cgroup_oom_kills()
+    log("heartbeat pid=%d rss_kb=%s cgroup_oom_kill=%s"
+        % (os.getpid(), "n/a" if rss is None else rss,
+           "n/a" if oom is None else oom))
+
+
+def _beat_if_due(last, secs):
+    """Write a heartbeat if one is due; return the (possibly updated) stamp."""
+    if time.time() - last >= secs:
+        log_heartbeat()
+        return time.time()
+    return last
 
 
 def load_json(path, default):
@@ -271,12 +315,13 @@ def cmd_serve(args):
     except Exception as e:
         log("notifyStart failed (continuing): %s" % e)
     log("serving; owner=%s pid=%d" % (owner, os.getpid()))
+    hb_secs = _cfg_int("serve_heartbeat_secs", DEFAULT_HEARTBEAT_SECS)
     last_heartbeat = time.time()
     backoff = 5
     while not stop_requested:
-        if time.time() - last_heartbeat >= HEARTBEAT_SECS:
-            log_heartbeat()
-            last_heartbeat = time.time()
+        # Also called after each backoff sleep below, so a run of failed
+        # polls cannot make the heartbeat look like a crash gap.
+        last_heartbeat = _beat_if_due(last_heartbeat, hb_secs)
         try:
             resp = post(base, "/ilink/bot/getupdates",
                         {"get_updates_buf": cursor, "base_info": base_info()},
@@ -284,6 +329,7 @@ def cmd_serve(args):
         except Exception as e:
             log("getUpdates error: %s; backoff %ss" % (e, backoff))
             time.sleep(backoff)
+            last_heartbeat = _beat_if_due(last_heartbeat, hb_secs)
             backoff = min(backoff * 2, 120)
             continue
         ret = resp.get("ret", 0)
@@ -297,6 +343,7 @@ def cmd_serve(args):
             # reset to 5 only after a successful (ret == 0) poll below.
             log("getUpdates ret=%s errmsg=%s; backoff %ss" % (ret, resp.get("errmsg"), backoff))
             time.sleep(backoff)
+            last_heartbeat = _beat_if_due(last_heartbeat, hb_secs)
             backoff = min(backoff * 2, 120)
             continue
         backoff = 5
@@ -732,7 +779,8 @@ def entry():
     """
     try:
         return main()
-    except SystemExit:
+    except SystemExit as e:
+        log("exiting; code=%s" % (e.code,))
         raise
     except BaseException:
         log("FATAL uncaught exception:\n%s" % traceback.format_exc())

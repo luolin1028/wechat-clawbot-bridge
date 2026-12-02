@@ -1,0 +1,6 @@
+{
+  "_comment": "Single source of truth for the timing constants shared by prepare_reply.py, the inbox hook, touch_processing.py and bridge.py serve. They used to be hardcoded in three places (hook 600 s throttle vs prepare STALE_SECS 120 s), which is how a stranded message could wait 10 minutes. Change it here only.",
+  "stale_secs": 240,
+  "worker_touch_secs": 60,
+  "serve_heartbeat_secs": 60
+}

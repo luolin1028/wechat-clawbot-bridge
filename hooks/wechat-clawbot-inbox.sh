@@ -29,11 +29,22 @@ fi
 # 14:47: a linger worker marked a message in-progress at 14:47:52
 # and then never replied; with a 300 s window the hook stayed silent
 # and the message sat unanswered for 5 minutes.)
+# One shared number for every component (bridge_config.json): the worker
+# refreshes its own in-progress mark every worker_touch_secs, so the window
+# only has to outlast that plus the longest single blocking tool call.
+STALE_SECS=240
+if [[ -f "$BRIDGE_DIR/bridge_config.json" ]]; then
+  cfg_stale="$(jq -r '.stale_secs // 240' "$BRIDGE_DIR/bridge_config.json" 2>/dev/null || echo 240)"
+  if [[ "$cfg_stale" =~ ^[0-9]+$ ]] && (( cfg_stale > 0 )); then
+    STALE_SECS="$cfg_stale"
+  fi
+fi
+
 processing_ids='[]'
 if [[ -f "$BRIDGE_DIR/processing.json" ]]; then
   now_proc="$(date +%s)"
-  processing_ids="$(jq -c --argjson now "$now_proc" '
-    [ to_entries[] | select(.value > ($now - 120)) | .key ]
+  processing_ids="$(jq -c --argjson now "$now_proc" --argjson stale "$STALE_SECS" '
+    [ to_entries[] | select(.value > ($now - $stale)) | .key ]
   ' "$BRIDGE_DIR/processing.json" 2>/dev/null || echo '[]')"
 fi
 
@@ -63,7 +74,7 @@ state="$(hook_state_get)"
 last_ids="$(printf '%s' "$state" | jq -c '.last_ids // []')"
 last_ts="$(printf '%s' "$state" | jq -r '.last_ts // 0')"
 now="$(date +%s)"
-if [[ "$unprocessed" == "$last_ids" ]] && (( now - last_ts < 120 )); then
+if [[ "$unprocessed" == "$last_ids" ]] && (( now - last_ts < STALE_SECS )); then
   silent "already woken for these messages" "{\"count\":$count}"
 fi
 
@@ -92,12 +103,36 @@ if (( added_count > 0 )); then
   fi
   ack_line="$(jq -cn --arg mid "$first_id" --arg text "$ack_text" \
     '{message_id:$mid, kind:"ack", text:$text}')"
-  if printf '%s\n' "$ack_line" >> "$BRIDGE_DIR/replies.jsonl"; then
-    # Fire-and-forget: the ack must not delay the wake. setsid detaches
-    # the sender so the hook runtime cannot kill it when the hook exits.
-    ( cd "$BRIDGE_DIR" && setsid nohup python3 "$BRIDGE_DIR/send_replies.py" \
-        >> "$BRIDGE_DIR/send.log" 2>&1 < /dev/null & ) \
-      || log "ack sender launch failed" '{}'
+  ack_ok=0
+  if command -v flock >/dev/null 2>&1; then
+    # Append under the same .state.lock that send_replies.py truncates
+    # replies.jsonl with. An unlocked append can land between its read and
+    # its truncate and be silently swallowed: the ack would never go out and
+    # nothing would retry it.
+    if exec 9>>"$BRIDGE_DIR/.state.lock"; then
+      if flock -x 9; then
+        if printf '%s\n' "$ack_line" >> "$BRIDGE_DIR/replies.jsonl"; then
+          ack_ok=1
+        fi
+        flock -u 9 || true
+      fi
+      exec 9>&-
+    fi
+  else
+    if printf '%s\n' "$ack_line" >> "$BRIDGE_DIR/replies.jsonl"; then
+      ack_ok=1
+    fi
+  fi
+  if (( ack_ok == 1 )); then
+    # Fire-and-forget: the ack must not delay the wake. setsid detaches the
+    # sender so the hook runtime cannot kill it when the hook exits.
+    if command -v setsid >/dev/null 2>&1; then
+      ( cd "$BRIDGE_DIR" && setsid nohup python3 "$BRIDGE_DIR/send_replies.py" \
+          >> "$BRIDGE_DIR/send.log" 2>&1 < /dev/null & ) || log "ack sender launch failed" '{}'
+    else
+      ( cd "$BRIDGE_DIR" && nohup python3 "$BRIDGE_DIR/send_replies.py" \
+          >> "$BRIDGE_DIR/send.log" 2>&1 < /dev/null & ) || log "ack sender launch failed" '{}'
+    fi
   else
     log "ack write failed" '{}'
   fi

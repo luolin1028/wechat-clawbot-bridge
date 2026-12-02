@@ -32,11 +32,27 @@ PROCESSED = os.path.join(BRIDGE_DIR, "processed.json")
 PROCESSING = os.path.join(BRIDGE_DIR, "processing.json")
 TO_REPLY = os.path.join(BRIDGE_DIR, "to_reply.json")
 LOCK = os.path.join(BRIDGE_DIR, ".state.lock")
-# "Fresh in-progress" window, in seconds. Must match the hook script's
-# 120 s: after that long without an answer the hook re-wakes a rescue
-# worker, and prepare must agree the entry is stale (re-add the task
-# and refresh the timestamp) instead of treating it as still handled.
-STALE_SECS = 120
+CONFIG = os.path.join(BRIDGE_DIR, "bridge_config.json")
+# "Fresh in-progress" window, in seconds, read from bridge_config.json so
+# this script, the hook and touch_processing.py can never disagree (the
+# old hardcoded hook 600 s vs prepare 120 s mismatch is what let a
+# stranded message wait 10 minutes). A live worker refreshes its own mark
+# every worker_touch_secs, so the window only has to be comfortably
+# longer than that plus the longest single blocking tool call.
+DEFAULT_STALE_SECS = 240
+
+
+def load_stale_secs():
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+        val = int(cfg.get("stale_secs", DEFAULT_STALE_SECS))
+        return val if val > 0 else DEFAULT_STALE_SECS
+    except (OSError, ValueError, TypeError):
+        return DEFAULT_STALE_SECS
+
+
+STALE_SECS = load_stale_secs()
 
 
 def load_json(path, default):

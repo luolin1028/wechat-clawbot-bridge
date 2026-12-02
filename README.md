@@ -26,6 +26,14 @@
 
 详细流程、文件说明见 [docs/STATE.md](docs/STATE.md)。改造分析与方案见 [docs/remodel-plan.md](docs/remodel-plan.md)。
 
+## 分支
+
+- `feat/ack-status-observability`：即时确认、状态汇报、5s 轮询、抑唤修复、serve 取证。
+  方案见 [docs/plan-ack-status-observability.md](docs/plan-ack-status-observability.md)。
+- `fix/long-task-result-and-rescue`：在其之上修长任务结果被吞、长任务被救援抢占、
+  取证粒度不足、三处超时常量漂移。方案与验证见
+  [docs/plan-fix-long-task-result.md](docs/plan-fix-long-task-result.md)。
+
 ## 快速开始
 
 ```bash
