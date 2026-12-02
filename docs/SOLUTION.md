@@ -45,7 +45,7 @@
 | serve 取证（追加写、PID、心跳、traceback、OOM 计数） | README、remodel-plan 1-7/1-8、fix 方案 | **仪表已具备**；**死因仍不能定性**，需要部署后观察 24–48 小时，并看 `dmesg` / 退出码 |
 | 看门狗抑唤 600→180 | remodel-plan 1-8 | **本分支已修**（前两支漏了） |
 | Linger 漏接（08:56） | README、remodel-plan 5.2 | **本分支已修**（见上一节）并有回归测试 |
-| Linger 延长到闲 30 分钟 / 总 60 分钟 | README、remodel-plan 1-6 / 第九节需确认 | **故意没改数字**。漏接已修，只改 prompt 两个数字即可，但运行时会不会在长 linger 里杀掉 worker 是未知风险，方案本身要求先征得同意。需要的话把 prompt 里 300/600 同时改为 1800/3600，「不足 2 分钟」改为「不足 5 分钟」 |
+| Linger 延长到闲 30 分钟 / 总 60 分钟 | README、remodel-plan 1-6 / 第九节需确认 | **2026-12-02 已改为 1800/3600 上线测试**（漏接根因已修；同时把「不足 2 分钟」改为「不足 5 分钟」）。风险仍在：运行时会不会在长 linger 里杀掉 worker 未知，若 worker 在 linger 中被杀，下条消息回落到冷启动，不丢消息；观察一段时间，若常被杀则改回 300/600 |
 | Worker 冷启动拆解（启动打点） | README、remodel-plan 2-1 | **打点已加上**。极简上下文对照、常驻寿命测试必须在真实运行时环境做，这边跑不了 |
 | 状态汇报 | README、remodel-plan 3-1 | **本分支已具备**（prompt 规则 + 发送层 `kind=status`） |
 | Worker 冷启动 19–108s 本身 | README 瓶颈 1、remodel-plan 2.3/5.3 | **桥代码解决不了**。跟进走同一套代码只要 12s，慢在运行时拉起 worker |
