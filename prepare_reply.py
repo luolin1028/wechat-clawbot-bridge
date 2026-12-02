@@ -8,12 +8,17 @@ deletes a pending task (an earlier version overwrote to_reply.json,
 which wiped a task when a second prepare ran before the worker read it).
 Newly added messages are marked in-progress in processing.json
 (atomic, under a file lock). Entries whose message is now in
-processed.json are dropped from to_reply.json. Self-heal: a message
-that is freshly in-progress but missing from to_reply.json gets its
-task re-created.
+processed.json are dropped from to_reply.json. A surviving task whose
+in-progress mark is stale (or missing) gets its timestamp refreshed so
+the hook wakes at most one rescue worker per 120 s window instead of one
+per tick. Self-heal: a message that is freshly in-progress but missing
+from to_reply.json gets its task re-created.
 
-Prints {"count": N, "message_ids": [...]} where N is the number of
-messages in to_reply.json after merging. Exit 0 unless files are broken.
+Prints {"count": N, "message_ids": [...], "added": [...]} where N is
+the number of messages in to_reply.json after merging and "added" lists
+the ids newly inserted into to_reply.json by this run (self-healed
+tasks are not counted: they were queued before, so they may already
+have been acknowledged). Exit 0 unless files are broken.
 """
 import fcntl
 import json
@@ -99,8 +104,16 @@ def main():
                 continue  # already answered; drop from the task list
             merged_ids.add(mid)
             merged.append(e)
+            # A pending task that is not fresh in processing.json means the
+            # worker that owned it died. Keep the task (never wipe) and
+            # refresh its in-progress timestamp so the hook does not wake a
+            # rescue worker on every tick after this one; the 120 s window
+            # then applies to the new worker.
+            if mid not in fresh:
+                processing[mid] = now
 
         # Add newly discovered unprocessed messages.
+        added = []
         for mid, entry in by_id.items():
             if mid in processed_set or mid in fresh or mid in merged_ids:
                 continue
@@ -112,6 +125,7 @@ def main():
             })
             merged_ids.add(mid)
             processing[mid] = now
+            added.append(mid)
 
         # Self-heal: freshly in-progress but missing from to_reply
         # (task lost) -> re-create the task from inbox.
@@ -137,7 +151,8 @@ def main():
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
     print(json.dumps({"count": len(merged),
-                      "message_ids": [t["message_id"] for t in merged]},
+                      "message_ids": [t["message_id"] for t in merged],
+                      "added": added},
                      ensure_ascii=False))
     return 0
 

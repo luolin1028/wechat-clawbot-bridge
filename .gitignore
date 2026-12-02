@@ -10,7 +10,9 @@ to_reply.json
 replies.jsonl
 sending.json
 inbox.jsonl
+acked.json
 serve.log
+send.log
 bridge.log
 .state.lock
 

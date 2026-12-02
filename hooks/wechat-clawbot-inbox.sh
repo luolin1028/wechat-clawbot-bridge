@@ -51,18 +51,57 @@ if [[ "$count" == "0" ]]; then
   silent "no new wechat messages" '{"count":0}'
 fi
 
-# Don't re-wake for the same set within 10 minutes; the worker is on it.
+# A stale id means the worker died: wake the rescue worker right away
+# instead of waiting out the old 600 s throttle (which blocked rescue for
+# up to 10 minutes; the 120 s/600 s contradiction noted in README).
+# prepare_reply.py refreshes the in-progress mark before the wake, so a
+# healthy rescue is followed by 120 s of silence (ids that are fresh in
+# processing.json are already excluded from "unprocessed" above). The
+# 120 s floor below is only a safety net for a failing prepare: never
+# wake twice for the same unchanged set within one stale window.
 state="$(hook_state_get)"
 last_ids="$(printf '%s' "$state" | jq -c '.last_ids // []')"
 last_ts="$(printf '%s' "$state" | jq -r '.last_ts // 0')"
 now="$(date +%s)"
-if [[ "$unprocessed" == "$last_ids" ]] && (( now - last_ts < 600 )); then
+if [[ "$unprocessed" == "$last_ids" ]] && (( now - last_ts < 120 )); then
   silent "already woken for these messages" "{\"count\":$count}"
 fi
 
 # Prepare the reply task with a script (mechanical: set-difference +
 # in-progress marks) so the worker only reads to_reply.json and composes.
-python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1 || log "prepare_reply failed" '{}'
+# Capture its "added" list so genuinely new messages get an immediate ack.
+prep_out=""
+if ! prep_out="$(python3 "$BRIDGE_DIR/prepare_reply.py" 2>/dev/null)"; then
+  log "prepare_reply failed" '{}'
+  prep_out=""
+fi
+added='[]'
+if [[ -n "$prep_out" ]]; then
+  added="$(printf '%s' "$prep_out" | jq -c '.added // []' 2>/dev/null || echo '[]')"
+fi
+if ! printf '%s' "$added" | jq -e 'type == "array"' >/dev/null 2>&1; then
+  added='[]'
+fi
+added_count="$(printf '%s' "$added" | jq -r 'length' 2>/dev/null || echo 0)"
+if (( added_count > 0 )); then
+  first_id="$(printf '%s' "$added" | jq -r '.[0]')"
+  if (( added_count == 1 )); then
+    ack_text="已收到指令，正在唤醒 Muse。"
+  else
+    ack_text="已收到 ${added_count} 条指令，正在唤醒 Muse。"
+  fi
+  ack_line="$(jq -cn --arg mid "$first_id" --arg text "$ack_text" \
+    '{message_id:$mid, kind:"ack", text:$text}')"
+  if printf '%s\n' "$ack_line" >> "$BRIDGE_DIR/replies.jsonl"; then
+    # Fire-and-forget: the ack must not delay the wake. setsid detaches
+    # the sender so the hook runtime cannot kill it when the hook exits.
+    ( cd "$BRIDGE_DIR" && setsid nohup python3 "$BRIDGE_DIR/send_replies.py" \
+        >> "$BRIDGE_DIR/send.log" 2>&1 < /dev/null & ) \
+      || log "ack sender launch failed" '{}'
+  else
+    log "ack write failed" '{}'
+  fi
+fi
 
 # Typing indicator DISABLED 2026-12-01 14:54 per user request: the user
 # never saw it on their side, and the 14:39 foreground call coincided

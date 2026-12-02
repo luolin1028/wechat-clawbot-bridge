@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +54,10 @@ CHANNEL_VERSION = "2.4.8"
 CLIENT_VERSION = (2 << 16) | (4 << 8) | 8  # 2.4.8 -> 132104
 BOT_AGENT = "Muse/1.0"
 
+# Serve writes one heartbeat line this often so an OOM/runtime kill can
+# be told apart from an uncaught exception in the message loop.
+HEARTBEAT_SECS = 3600
+
 stop_requested = False
 
 
@@ -64,6 +69,21 @@ def log(msg):
             f.write(line + "\n")
     except OSError:
         pass
+
+
+def _rss_kb():
+    """Resident set size in KiB, or None when /proc is unavailable."""
+    try:
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def log_heartbeat():
+    rss = _rss_kb()
+    log("heartbeat pid=%d rss_kb=%s" % (os.getpid(), "n/a" if rss is None else rss))
 
 
 def load_json(path, default):
@@ -245,13 +265,18 @@ def cmd_serve(args):
     state = load_json(CURSOR_FILE, {})
     cursor = state.get("get_updates_buf", "")
     seen = set(state.get("seen_ids", []))
+    log("serve starting; pid=%d base=%s" % (os.getpid(), base))
     try:
         post(base, "/ilink/bot/msg/notifystart", {"base_info": base_info()}, token=token, timeout=15)
     except Exception as e:
         log("notifyStart failed (continuing): %s" % e)
-    log("serving; owner=%s" % owner)
+    log("serving; owner=%s pid=%d" % (owner, os.getpid()))
+    last_heartbeat = time.time()
     backoff = 5
     while not stop_requested:
+        if time.time() - last_heartbeat >= HEARTBEAT_SECS:
+            log_heartbeat()
+            last_heartbeat = time.time()
         try:
             resp = post(base, "/ilink/bot/getupdates",
                         {"get_updates_buf": cursor, "base_info": base_info()},
@@ -313,7 +338,7 @@ def cmd_serve(args):
         post(base, "/ilink/bot/msg/notifystop", {"base_info": base_info()}, token=token, timeout=15)
     except Exception:
         pass
-    log("serve stopped")
+    log("serve stopped; pid=%d" % os.getpid())
     return 0
 
 
@@ -651,6 +676,7 @@ def cmd_status(args):
 
 def on_signal(signum, frame):
     global stop_requested
+    log("signal %d received; stopping after the current poll" % signum)
     stop_requested = True
 
 
@@ -697,5 +723,21 @@ def main():
     return 2
 
 
+def entry():
+    """Run main(), recording an uncaught exception before exiting.
+
+    The process may be started with `> serve.log` by a supervisor, which
+    would destroy the previous crash's stderr. Writing the traceback to
+    bridge.log (append-only) keeps the evidence.
+    """
+    try:
+        return main()
+    except SystemExit:
+        raise
+    except BaseException:
+        log("FATAL uncaught exception:\n%s" % traceback.format_exc())
+        raise
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(entry())
