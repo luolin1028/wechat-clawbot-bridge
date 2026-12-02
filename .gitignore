@@ -1,0 +1,25 @@
+# Auth + state (never commit these)
+auth.json
+qr.json
+qr.png
+cursor.json
+typing.json
+processed.json
+processing.json
+to_reply.json
+replies.jsonl
+sending.json
+inbox.jsonl
+serve.log
+bridge.log
+.state.lock
+
+# Backups + local test artifacts
+*.bak-*
+test-image.png
+media-generation-*
+
+# Python
+__pycache__/
+*.pyc
+venv/

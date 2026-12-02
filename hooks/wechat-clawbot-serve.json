@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "wechat-clawbot-serve",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/wechat-clawbot-serve.sh",
+  "prompt": "The WeChat ClawBot bridge serve loop is dead (the long-poll process that receives WeChat messages stopped). Restart it: first cd ~/workspace/wechat-clawbot-bridge as its own command, then run setsid nohup python3 bridge.py serve > serve.log 2>&1 < /dev/null & as its own command (do not chain the cd and the background launch with && before &, or the pid will be wrong). Then verify with ps aux | grep '[b]ridge.py serve' and tail serve.log and bridge.log for a fresh 'serving' line. If it fails to stay up, check bridge.log for the error and check auth with python3 bridge.py status, and report the failure instead of restarting in a loop. Summarize what you did in your execute summary.",
+  "poll_interval_secs": 120,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "zh-CN",
+  "created_at_ms": 1796100413450,
+  "updated_at_ms": 1796100443167
+}

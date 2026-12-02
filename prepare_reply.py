@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Prepare the reply task for the WeChat worker (mechanical, no LLM).
+
+Reads inbox.jsonl, processed.json, processing.json, and the existing
+to_reply.json. Computes unprocessed messages (in inbox, not processed,
+not freshly in-progress) and MERGES them into to_reply.json — it never
+deletes a pending task (an earlier version overwrote to_reply.json,
+which wiped a task when a second prepare ran before the worker read it).
+Newly added messages are marked in-progress in processing.json
+(atomic, under a file lock). Entries whose message is now in
+processed.json are dropped from to_reply.json. Self-heal: a message
+that is freshly in-progress but missing from to_reply.json gets its
+task re-created.
+
+Prints {"count": N, "message_ids": [...]} where N is the number of
+messages in to_reply.json after merging. Exit 0 unless files are broken.
+"""
+import fcntl
+import json
+import os
+import sys
+import time
+
+BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
+INBOX = os.path.join(BRIDGE_DIR, "inbox.jsonl")
+PROCESSED = os.path.join(BRIDGE_DIR, "processed.json")
+PROCESSING = os.path.join(BRIDGE_DIR, "processing.json")
+TO_REPLY = os.path.join(BRIDGE_DIR, "to_reply.json")
+LOCK = os.path.join(BRIDGE_DIR, ".state.lock")
+# "Fresh in-progress" window, in seconds. Must match the hook script's
+# 120 s: after that long without an answer the hook re-wakes a rescue
+# worker, and prepare must agree the entry is stale (re-add the task
+# and refresh the timestamp) instead of treating it as still handled.
+STALE_SECS = 120
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def atomic_write(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def main():
+    lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        processed = load_json(PROCESSED, [])
+        if not isinstance(processed, list):
+            processed = []
+        processed_set = set(processed)
+        processing = load_json(PROCESSING, {})
+        if not isinstance(processing, dict):
+            processing = {}
+        now = int(time.time())
+        fresh = {k for k, v in processing.items()
+                 if isinstance(v, int) and v > now - STALE_SECS}
+
+        inbox = []
+        try:
+            with open(INBOX) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        inbox.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except FileNotFoundError:
+            pass
+        by_id = {}
+        for entry in inbox:
+            mid = entry.get("message_id")
+            if mid and mid not in by_id:
+                by_id[mid] = entry
+
+        # Existing pending tasks (preserve them; never wipe).
+        existing = load_json(TO_REPLY, [])
+        if not isinstance(existing, list):
+            existing = []
+        merged = []
+        merged_ids = set()
+        for e in existing:
+            if not isinstance(e, dict):
+                continue
+            mid = e.get("message_id")
+            if not mid or mid in merged_ids:
+                continue
+            if mid in processed_set:
+                continue  # already answered; drop from the task list
+            merged_ids.add(mid)
+            merged.append(e)
+
+        # Add newly discovered unprocessed messages.
+        for mid, entry in by_id.items():
+            if mid in processed_set or mid in fresh or mid in merged_ids:
+                continue
+            merged.append({
+                "message_id": mid,
+                "from_user_id": entry.get("from_user_id", ""),
+                "context_token": entry.get("context_token", ""),
+                "text": entry.get("text", ""),
+            })
+            merged_ids.add(mid)
+            processing[mid] = now
+
+        # Self-heal: freshly in-progress but missing from to_reply
+        # (task lost) -> re-create the task from inbox.
+        for mid, ts in list(processing.items()):
+            if mid in processed_set or mid in merged_ids:
+                continue
+            if not isinstance(ts, int) or ts <= now - STALE_SECS:
+                continue
+            entry = by_id.get(mid)
+            if not entry:
+                continue
+            merged.append({
+                "message_id": mid,
+                "from_user_id": entry.get("from_user_id", ""),
+                "context_token": entry.get("context_token", ""),
+                "text": entry.get("text", ""),
+            })
+            merged_ids.add(mid)
+
+        atomic_write(PROCESSING, processing)
+        atomic_write(TO_REPLY, merged)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    print(json.dumps({"count": len(merged),
+                      "message_ids": [t["message_id"] for t in merged]},
+                     ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

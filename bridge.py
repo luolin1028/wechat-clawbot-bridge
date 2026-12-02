@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""WeChat ClawBot bridge for Muse (own implementation, stdlib only).
+
+Speaks Tencent's official openclaw-weixin (iLink) protocol directly:
+  - login:  fetch a bind QR code, poll its status until confirmed,
+            save the bot token to auth.json (chmod 600).
+  - serve:  long-poll getUpdates, append inbound user text messages
+            to inbox.jsonl for Muse to process.
+  - send:   send one text reply via sendMessage.
+  - send-image / send-file / send-video: AES-encrypt + CDN-upload
+            the file, then send it as a media item (ported from
+            upstream gfydfhcf/wechat-ilink-muse-bridge; AES via
+            openssl CLI, no new dependency).
+  - typing: show/cancel the "typing..." indicator (getconfig
+            typing_ticket, cached 9 min; decorative, never fatal).
+  - status: show login state and queue counts.
+
+Design notes (see STATE.md):
+  - Text messages only in v1. Only the bound user (ilink_user_id)
+    is treated as a valid sender; anything else is logged and ignored.
+  - The bot token is never printed or logged. Auth lives in auth.json.
+  - getUpdates ret -14 means a one-hour account session pause: sleep 3600s.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+AUTH_FILE = os.path.join(BASE_DIR, "auth.json")
+QR_FILE = os.path.join(BASE_DIR, "qr.json")
+CURSOR_FILE = os.path.join(BASE_DIR, "cursor.json")
+INBOX_FILE = os.path.join(BASE_DIR, "inbox.jsonl")
+PROCESSED_FILE = os.path.join(BASE_DIR, "processed.json")
+TYPING_FILE = os.path.join(BASE_DIR, "typing.json")
+LOG_FILE = os.path.join(BASE_DIR, "bridge.log")
+
+CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+MEDIA_MAX_BYTES = 100 * 1024 * 1024  # upstream cap: whole file is AES-encrypted + uploaded in one POST
+
+DEFAULT_BASE = "https://ilinkai.weixin.qq.com"
+CHANNEL_VERSION = "2.4.8"
+CLIENT_VERSION = (2 << 16) | (4 << 8) | 8  # 2.4.8 -> 132104
+BOT_AGENT = "Muse/1.0"
+
+stop_requested = False
+
+
+def log(msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data, mode=0o600):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def random_uin():
+    n = random.getrandbits(32)
+    return base64.b64encode(str(n).encode("ascii")).decode("ascii")
+
+
+def base_info():
+    return {"channel_version": CHANNEL_VERSION, "bot_agent": BOT_AGENT}
+
+
+def headers(token=None, qr_poll=False):
+    h = {
+        "Content-Type": "application/json",
+        "iLink-App-Id": "bot",
+        "iLink-App-ClientVersion": str(CLIENT_VERSION),
+    }
+    if not qr_poll:
+        h["AuthorizationType"] = "ilink_bot_token"
+        h["X-WECHAT-UIN"] = random_uin()
+    if token:
+        h["Authorization"] = "Bearer " + token
+    return h
+
+
+def post(base, path, body, token=None, timeout=30, qr_poll=False):
+    url = base.rstrip("/") + path
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers(token, qr_poll), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("HTTP %s on %s: %s" % (e.code, path, e.read()[:300].decode("utf-8", "replace")))
+
+
+def get(base, path, token=None, timeout=40):
+    url = base.rstrip("/") + path
+    req = urllib.request.Request(url, headers=headers(token, qr_poll=True), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("HTTP %s on %s: %s" % (e.code, path, e.read()[:300].decode("utf-8", "replace")))
+
+
+def load_auth():
+    auth = load_json(AUTH_FILE, None)
+    if not auth or not auth.get("bot_token"):
+        return None
+    return auth
+
+
+def cmd_login(args):
+    auth = load_auth()
+    local_tokens = []
+    if auth:
+        local_tokens = auth.get("local_tokens", [])[-10:]
+    body = {"local_token_list": local_tokens}
+    log("fetching bind QR code ...")
+    resp = post(DEFAULT_BASE, "/ilink/bot/get_bot_qrcode?bot_type=3", body, timeout=90)
+    qrcode = resp.get("qrcode")
+    content = resp.get("qrcode_img_content")
+    if not qrcode or not content:
+        log("QR fetch failed, response: %s" % json.dumps(resp, ensure_ascii=False)[:500])
+        return 1
+    save_json(QR_FILE, {"qrcode": qrcode, "qrcode_img_content": content}, mode=0o600)
+    log("QR code saved to qr.json (qrcode_img_content length %d)" % len(content))
+    print("QR_CONTENT_TYPE: %s" % ("url" if content.startswith("http") else "inline"))
+    print("QR_CONTENT_HEAD: %s" % content[:200])
+    print("Scan the QR code with WeChat, then run: bridge.py wait-login")
+    return 0
+
+
+def cmd_wait_login(args):
+    qr = load_json(QR_FILE, None)
+    if not qr or not qr.get("qrcode"):
+        log("no qr.json; run bridge.py login first")
+        return 1
+    qrcode = qr["qrcode"]
+    base = DEFAULT_BASE
+    verify_code = args.verify_code or ""
+    refreshes = 0
+    deadline = time.time() + 280
+    while time.time() < deadline and not stop_requested:
+        qs = "?qrcode=" + urllib.parse.quote(qrcode)
+        if verify_code:
+            qs += "&verify_code=" + urllib.parse.quote(verify_code)
+        try:
+            resp = get(base, "/ilink/bot/get_qrcode_status" + qs, timeout=40)
+        except Exception as e:
+            log("poll error (%s), retrying as wait" % e)
+            time.sleep(2)
+            continue
+        status = str(resp.get("status", "wait"))
+        log("qr status: %s" % status)
+        if "need_verifycode" in status:
+            print("NEED_VERIFYCODE: phone shows digits; rerun with --verify-code <digits>")
+            save_json(QR_FILE, {"qrcode": qrcode, "qrcode_img_content": qr.get("qrcode_img_content", "")}, mode=0o600)
+            return 2
+        if status == "scaned":
+            verify_code = ""
+            continue
+        if status == "scaned_but_redirect" and resp.get("redirect_host"):
+            base = "https://" + resp["redirect_host"]
+            log("redirecting polls to %s" % base)
+            continue
+        if status == "binded_redirect":
+            log("already bound; no new credentials")
+            return 0
+        if status in ("expired", "verify_code_blocked"):
+            refreshes += 1
+            if refreshes > 3:
+                log("too many QR refreshes; start over")
+                return 1
+            log("refreshing QR code ...")
+            body = {"local_token_list": []}
+            resp2 = post(DEFAULT_BASE, "/ilink/bot/get_bot_qrcode?bot_type=3", body, timeout=90)
+            qrcode = resp2.get("qrcode")
+            save_json(QR_FILE, {"qrcode": qrcode, "qrcode_img_content": resp2.get("qrcode_img_content", "")}, mode=0o600)
+            print("QR_CONTENT_HEAD: %s" % (resp2.get("qrcode_img_content", "")[:200]))
+            verify_code = ""
+            continue
+        if status == "confirmed":
+            auth = {
+                "bot_token": resp.get("bot_token"),
+                "ilink_bot_id": resp.get("ilink_bot_id"),
+                "baseurl": resp.get("baseurl") or base,
+                "ilink_user_id": resp.get("ilink_user_id"),
+                "local_tokens": [],
+            }
+            if not auth["bot_token"]:
+                log("confirmed but no bot_token in response")
+                return 1
+            old = load_auth()
+            tokens = (old.get("local_tokens", []) if old else []) + [auth["bot_token"]]
+            auth["local_tokens"] = tokens[-10:]
+            save_json(AUTH_FILE, auth, mode=0o600)
+            log("login confirmed; bot id %s, user id %s" % (auth["ilink_bot_id"], auth["ilink_user_id"]))
+            print("LOGIN_OK bot_id=%s user_id=%s" % (auth["ilink_bot_id"], auth["ilink_user_id"]))
+            return 0
+        time.sleep(1)
+    log("wait-login timed out; rerun bridge.py wait-login to continue polling")
+    return 1
+
+
+def extract_text(msg):
+    parts = []
+    for item in msg.get("item_list") or []:
+        if item.get("type") == 1 and item.get("text_item"):
+            parts.append(item["text_item"].get("text", ""))
+    return "".join(parts)
+
+
+def cmd_serve(args):
+    auth = load_auth()
+    if not auth:
+        log("not logged in; run bridge.py login first")
+        return 1
+    base = auth.get("baseurl") or DEFAULT_BASE
+    token = auth["bot_token"]
+    owner = auth.get("ilink_user_id") or ""
+    state = load_json(CURSOR_FILE, {})
+    cursor = state.get("get_updates_buf", "")
+    seen = set(state.get("seen_ids", []))
+    try:
+        post(base, "/ilink/bot/msg/notifystart", {"base_info": base_info()}, token=token, timeout=15)
+    except Exception as e:
+        log("notifyStart failed (continuing): %s" % e)
+    log("serving; owner=%s" % owner)
+    backoff = 5
+    while not stop_requested:
+        try:
+            resp = post(base, "/ilink/bot/getupdates",
+                        {"get_updates_buf": cursor, "base_info": base_info()},
+                        token=token, timeout=70)
+        except Exception as e:
+            log("getUpdates error: %s; backoff %ss" % (e, backoff))
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+            continue
+        ret = resp.get("ret", 0)
+        if ret == -14 or resp.get("errcode") == -14:
+            log("ret -14: one-hour session pause; sleeping 3600s")
+            time.sleep(3600)
+            continue
+        if ret != 0:
+            # Exponential backoff (was: fixed 5 s sleep, hammering the
+            # server on persistent errors). Grows 5 -> 10 -> ... -> 120 s;
+            # reset to 5 only after a successful (ret == 0) poll below.
+            log("getUpdates ret=%s errmsg=%s; backoff %ss" % (ret, resp.get("errmsg"), backoff))
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+            continue
+        backoff = 5
+        new_cursor = resp.get("get_updates_buf") or ""
+        if new_cursor:
+            cursor = new_cursor
+        fresh = 0
+        for msg in resp.get("msgs") or []:
+            mid = str(msg.get("message_id", "")) or msg.get("client_id", "")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            if len(seen) > 2000:
+                seen = set(list(seen)[-1000:])
+            if msg.get("message_type") != 1:
+                continue
+            text = extract_text(msg)
+            if not text.strip():
+                continue
+            if owner and msg.get("from_user_id") and msg.get("from_user_id") != owner:
+                log("ignoring message from non-owner sender")
+                continue
+            entry = {
+                "message_id": mid,
+                "from_user_id": msg.get("from_user_id", ""),
+                "to_user_id": msg.get("to_user_id", ""),
+                "session_id": msg.get("session_id", ""),
+                "context_token": msg.get("context_token", ""),
+                "text": text,
+                "ts": int(time.time()),
+            }
+            with open(INBOX_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fresh += 1
+        if fresh:
+            log("queued %d new message(s)" % fresh)
+        save_json(CURSOR_FILE, {"get_updates_buf": cursor, "seen_ids": sorted(seen)[-1000:]}, mode=0o600)
+    try:
+        post(base, "/ilink/bot/msg/notifystop", {"base_info": base_info()}, token=token, timeout=15)
+    except Exception:
+        pass
+    log("serve stopped")
+    return 0
+
+
+# Exit codes for `bridge.py send` (consumed by send_replies.py):
+#   0 = server returned ret 0, definitely sent.
+#   2 = definitely NOT sent (explicit ret != 0, HTTP error, or the
+#       connection never established) - safe to retry.
+#   3 = delivery UNKNOWN: the request was sent but the reply was lost
+#       (e.g. the server closed the connection while we read the
+#       response). The server usually still delivers it, so do NOT
+#       blindly retry - that sends a duplicate.
+SEND_OK = 0
+SEND_NOT_SENT = 2
+SEND_UNKNOWN = 3
+
+
+def _classify_send_error(e):
+    """Classify a post() exception as NOT_SENT (retryable) or UNKNOWN."""
+    import http.client
+    import socket
+    err = e
+    # urllib wraps transport errors in URLError; unwrap to the cause.
+    if isinstance(err, urllib.error.URLError):
+        err = err.reason
+    if isinstance(err, (http.client.RemoteDisconnected,
+                        http.client.BadStatusLine,
+                        ConnectionResetError,
+                        socket.timeout, TimeoutError)):
+        return SEND_UNKNOWN
+    if isinstance(err, (ConnectionRefusedError, socket.gaierror)):
+        return SEND_NOT_SENT
+    if isinstance(err, RuntimeError):
+        # post() raises RuntimeError for HTTP error responses: the
+        # server answered with an error status, so it did not accept.
+        return SEND_NOT_SENT
+    # Anything else: assume it may have been sent; do not duplicate.
+    return SEND_UNKNOWN
+
+
+def _send_msg(to, context, item_list, token, base):
+    """Send one message (any item_list) via sendmessage.
+
+    Returns (exit_code, resp): 0 definitely sent, 2 definitely not
+    sent (safe to retry), 3 delivery unknown (do NOT retry).
+    """
+    msg = {
+        "from_user_id": "",
+        "to_user_id": to,
+        "client_id": str(uuid.uuid4()),
+        "message_type": 2,
+        "message_state": 2,
+        "item_list": item_list,
+    }
+    if context:
+        msg["context_token"] = context
+    body = {"msg": msg, "base_info": base_info()}
+    try:
+        resp = post(base, "/ilink/bot/sendmessage", body, token=token, timeout=30)
+    except Exception as e:
+        return _classify_send_error(e), None
+    if resp.get("ret", 0) != 0:
+        return SEND_NOT_SENT, resp
+    return SEND_OK, resp
+
+
+def _aes_ecb_encrypt(data, key):
+    """AES-128-ECB with PKCS#7 padding, via the openssl CLI.
+
+    stdlib has no AES and neither system python3 nor the bridge venv
+    has `cryptography` installed; openssl is present on this machine.
+    Verified against the FIPS-197 vector (key 000102..0f, plaintext
+    001122..ff -> ciphertext 69c4e0d86a7b0430d8cdb78070b4c55a).
+    """
+    pad_len = 16 - (len(data) % 16)
+    padded = data + bytes([pad_len]) * pad_len
+    proc = subprocess.run(
+        ["openssl", "enc", "-aes-128-ecb", "-K", key.hex(), "-nopad"],
+        input=padded, capture_output=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError("openssl AES encrypt failed: %s" % proc.stderr[:200].decode("utf-8", "replace"))
+    return proc.stdout
+
+
+def _get_typing_ticket(to, context, token, base, force=False):
+    """Fetch (or reuse, TTL 540 s) the typing_ticket for a user.
+
+    Ported from upstream gfydfhcf/wechat-ilink-muse-bridge ilink.py:
+    getconfig with {ilink_user_id, context_token} returns a
+    typing_ticket; the ticket is cached per user in typing.json.
+    Returns the ticket or None.
+    """
+    cache = load_json(TYPING_FILE, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    now = int(time.time())
+    entry = cache.get(to) or {}
+    if (not force and entry.get("typing_ticket")
+            and entry.get("context_token") == context
+            and now - entry.get("at", 0) < 540):
+        return entry["typing_ticket"]
+    try:
+        resp = post(base, "/ilink/bot/getconfig",
+                    {"ilink_user_id": to, "context_token": context,
+                     "base_info": {"channel_version": CHANNEL_VERSION}},
+                    token=token, timeout=20)
+    except Exception as e:
+        log("getconfig failed: %s" % e)
+        return None
+    ticket = resp.get("typing_ticket")
+    if ticket:
+        cache[to] = {"typing_ticket": ticket, "at": now, "context_token": context}
+        save_json(TYPING_FILE, cache, mode=0o600)
+    return ticket
+
+
+def cmd_typing(args):
+    """Show/cancel the "typing..." indicator. Decorative only: failure
+    must never break the reply flow (callers should ignore failure)."""
+    auth = load_auth()
+    if not auth:
+        log("not logged in; run bridge.py login first")
+        print("NO_TOKEN")
+        return 1
+    status = {"start": 1, "stop": 2}.get(args.status)
+    if status is None:
+        print("TYPING_BAD_STATUS")
+        return 2
+    base = auth.get("baseurl") or DEFAULT_BASE
+    token = auth["bot_token"]
+    ticket = _get_typing_ticket(args.to, args.context, token, base)
+    if not ticket:
+        print("NO_TYPING_TICKET")
+        return 1
+    for attempt in (0, 1):
+        try:
+            resp = post(base, "/ilink/bot/sendtyping",
+                        {"ilink_user_id": args.to, "typing_ticket": ticket,
+                         "status": status,
+                         "base_info": {"channel_version": CHANNEL_VERSION}},
+                        token=token, timeout=20)
+        except Exception as e:
+            log("sendtyping error: %s" % e)
+            print("TYPING_ERROR:%s" % e)
+            return 1
+        if resp.get("ret", 0) == 0:
+            print("TYPING_OK")
+            return 0
+        if attempt == 1:
+            break
+        # Ticket may have expired: force-refresh once and retry.
+        ticket = _get_typing_ticket(args.to, args.context, token, base, force=True)
+        if not ticket:
+            print("NO_TYPING_TICKET")
+            return 1
+    log("sendtyping failed: %s" % json.dumps(resp, ensure_ascii=False)[:300])
+    print("TYPING_FAILED")
+    return 1
+
+
+def _upload_media(to, data, media_type, token, base):
+    """AES-encrypt media bytes and upload them to the WeChat CDN.
+
+    Ported from upstream ilink.py _upload_media. Protocol notes
+    (verified upstream, see their comments): getuploadurl's aeskey
+    is a hex string; the message's CDNMedia.aes_key is base64 of
+    that hex string; getuploadurl's media_type is a different enum
+    (1=IMG, 2=VID, 3=FILE, 4=VOICE) from the message item type
+    (2=IMAGE, 3=VOICE, 4=FILE, 5=VIDEO), so it must be mapped.
+    The CDN upload response header x-encrypted-param is the
+    download parameter. Returns the dict _media_item needs.
+    """
+    key = os.urandom(16)
+    aeskey_hex = key.hex()
+    filekey = "%032x" % random.getrandbits(128)
+    ciphertext = _aes_ecb_encrypt(data, key)
+    upload_type = {2: 1, 3: 4, 4: 3, 5: 2}[media_type]
+    body = {
+        "filekey": filekey,
+        "media_type": upload_type,
+        "to_user_id": to,
+        "rawsize": len(data),
+        "rawfilemd5": hashlib.md5(data).hexdigest(),
+        "filesize": len(ciphertext),
+        "aeskey": aeskey_hex,
+        "no_need_thumb": True,
+        "base_info": {"channel_version": CHANNEL_VERSION},
+    }
+    # Retry once on transport failure: nothing has been sent as a
+    # message yet, so re-uploading the same ciphertext is safe.
+    # (The ilink server/CDN drops connections fairly often — the
+    # serve long-poll hits the same "Remote end closed connection"
+    # several times an hour — so a single retry is worth it here,
+    # unlike sendmessage, where a retry can duplicate the message.)
+    last_err = None
+    for _attempt in (0, 1):
+        try:
+            r = post(base, "/ilink/bot/getuploadurl", body, token=token, timeout=20)
+            upload_param = r.get("upload_param")
+            full_url = r.get("upload_full_url")
+            if not upload_param and not full_url:
+                raise RuntimeError("getuploadurl no upload_param: %s" % str(r)[:200])
+            # Prefer a server-provided full upload URL when present.
+            url = full_url or (
+                "%s/upload?encrypted_query_param=%s&filekey=%s" % (
+                    CDN_BASE_URL,
+                    urllib.parse.quote(upload_param, safe=""),
+                    filekey))
+            req = urllib.request.Request(url, data=ciphertext, method="POST",
+                                         headers={"Content-Type": "application/octet-stream"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    download_param = resp.headers.get("x-encrypted-param")
+            except urllib.error.HTTPError as e:
+                raise RuntimeError("CDN upload HTTP %s" % e.code)
+            if not download_param:
+                raise RuntimeError("CDN upload: no x-encrypted-param header")
+            break
+        except Exception as e:
+            last_err = e
+            log("media upload attempt %d failed: %s" % (_attempt + 1, e))
+            time.sleep(2)
+    else:
+        raise RuntimeError("media upload failed twice: %s" % last_err)
+    return {
+        "media": {"encrypt_query_param": download_param,
+                  "aes_key": base64.b64encode(aeskey_hex.encode("ascii")).decode("ascii"),
+                  "encrypt_type": 1},
+        "md5": body["rawfilemd5"],
+        "rawsize": len(data),
+        "cipher_size": len(ciphertext),
+    }
+
+
+def _media_item(path, up, media_type):
+    if media_type == 2:  # IMAGE
+        return {"type": 2, "image_item": {"media": up["media"],
+                                          "mid_size": up["cipher_size"]}}
+    if media_type == 5:  # VIDEO
+        return {"type": 5, "video_item": {"media": up["media"],
+                                          "video_size": up["cipher_size"]}}
+    # FILE
+    return {"type": 4, "file_item": {"media": up["media"],
+                                     "file_name": os.path.basename(path),
+                                     "md5": up["md5"],
+                                     "len": str(up["rawsize"])}}
+
+
+def cmd_send_media(args, media_type):
+    """Send an image/file/video (reply mode; --context may be empty,
+    in which case the message is sent without a context_token —
+    the server does not validate it, same as proactive sends)."""
+    auth = load_auth()
+    if not auth:
+        log("not logged in; run bridge.py login first")
+        print("NO_TOKEN")
+        return 1
+    base = auth.get("baseurl") or DEFAULT_BASE
+    token = auth["bot_token"]
+    try:
+        size = os.path.getsize(args.file)
+    except OSError as e:
+        print("MEDIA_READ_ERROR:%s" % e)
+        return 1
+    if size > MEDIA_MAX_BYTES:
+        print("MEDIA_TOO_LARGE:%s exceeds %d bytes" % (os.path.basename(args.file), MEDIA_MAX_BYTES))
+        return 1
+    try:
+        with open(args.file, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        print("MEDIA_READ_ERROR:%s" % e)
+        return 1
+    try:
+        up = _upload_media(args.to, data, media_type, token, base)
+        item = _media_item(args.file, up, media_type)
+        code, resp = _send_msg(args.to, args.context, [item], token, base)
+    except Exception as e:
+        # Upload failed: nothing was sent, safe to retry later.
+        log("send-media failed: %s" % e)
+        print("SEND_ERROR:%s" % e)
+        return SEND_NOT_SENT
+    if code == SEND_OK:
+        log("sent media (%s, %d bytes) to %s" % (os.path.basename(args.file), size, args.to))
+        print("SEND_OK")
+        return SEND_OK
+    if code == SEND_UNKNOWN:
+        log("send-media unknown delivery, not retrying")
+        print("SEND_UNKNOWN")
+        return SEND_UNKNOWN
+    log("send-media rejected: %s" % json.dumps(resp, ensure_ascii=False)[:500] if resp else "no response")
+    print("SEND_FAILED")
+    return SEND_NOT_SENT
+
+
+def cmd_send(args):
+    auth = load_auth()
+    if not auth:
+        log("not logged in; run bridge.py login first")
+        return 1
+    base = auth.get("baseurl") or DEFAULT_BASE
+    token = auth["bot_token"]
+    code, resp = _send_msg(
+        args.to, args.context,
+        [{"type": 1, "text_item": {"text": args.text}}],
+        token, base)
+    if code == SEND_OK:
+        log("sent reply to %s (%d chars)" % (args.to, len(args.text)))
+        return SEND_OK
+    if code == SEND_UNKNOWN:
+        log("sendMessage unknown delivery, not retrying")
+        return SEND_UNKNOWN
+    if resp is not None:
+        log("sendMessage rejected: %s" % json.dumps(resp, ensure_ascii=False)[:500])
+    else:
+        log("sendMessage not sent (transport failed before server accepted it)")
+    return SEND_NOT_SENT
+
+
+def cmd_status(args):
+    auth = load_auth()
+    inbox = load_json(INBOX_FILE, None)
+    n_inbox = 0
+    if os.path.exists(INBOX_FILE):
+        with open(INBOX_FILE, encoding="utf-8") as f:
+            n_inbox = sum(1 for _ in f)
+    processed = set(load_json(PROCESSED_FILE, []))
+    print("logged_in: %s" % bool(auth))
+    if auth:
+        print("bot_id: %s" % auth.get("ilink_bot_id"))
+        print("user_id: %s" % auth.get("ilink_user_id"))
+    print("inbox_messages: %d" % n_inbox)
+    print("processed_ids: %d" % len(processed))
+    return 0
+
+
+def on_signal(signum, frame):
+    global stop_requested
+    stop_requested = True
+
+
+def main():
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    ap = argparse.ArgumentParser(description="WeChat ClawBot bridge for Muse")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("login", help="fetch a bind QR code")
+    w = sub.add_parser("wait-login", help="poll QR status until confirmed")
+    w.add_argument("--verify-code", default="")
+    sub.add_parser("serve", help="long-poll inbound messages into inbox.jsonl")
+    s = sub.add_parser("send", help="send one text reply")
+    s.add_argument("--to", required=True)
+    s.add_argument("--context", default="")
+    s.add_argument("--text", required=True)
+    t = sub.add_parser("typing", help="show/cancel the typing indicator")
+    t.add_argument("--to", required=True)
+    t.add_argument("--context", required=True)
+    t.add_argument("status", choices=["start", "stop"])
+    for _name, _help in (("send-image", "send one image reply"),
+                         ("send-file", "send one file reply"),
+                         ("send-video", "send one video reply")):
+        m = sub.add_parser(_name, help=_help)
+        m.add_argument("--to", required=True)
+        m.add_argument("--context", default="")
+        m.add_argument("--file", required=True)
+    sub.add_parser("status", help="show login state and queue counts")
+    args = ap.parse_args()
+    if args.cmd == "login":
+        return cmd_login(args)
+    if args.cmd == "wait-login":
+        return cmd_wait_login(args)
+    if args.cmd == "serve":
+        return cmd_serve(args)
+    if args.cmd == "send":
+        return cmd_send(args)
+    if args.cmd == "typing":
+        return cmd_typing(args)
+    if args.cmd in ("send-image", "send-file", "send-video"):
+        return cmd_send_media(args, {"send-image": 2, "send-file": 4, "send-video": 5}[args.cmd])
+    if args.cmd == "status":
+        return cmd_status(args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
