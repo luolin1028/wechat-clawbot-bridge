@@ -36,9 +36,9 @@ fi
 # One shared number for every component (bridge_config.json): the worker
 # refreshes its own in-progress mark every worker_touch_secs, so the window
 # only has to outlast that plus the longest single blocking tool call.
-STALE_SECS=240
+STALE_SECS=120
 if [[ -f "$BRIDGE_DIR/bridge_config.json" ]]; then
-  cfg_stale="$(jq -r '.stale_secs // 240' "$BRIDGE_DIR/bridge_config.json" 2>/dev/null || echo 240)"
+  cfg_stale="$(jq -r '.stale_secs // 120' "$BRIDGE_DIR/bridge_config.json" 2>/dev/null || echo 120)"
   if [[ "$cfg_stale" =~ ^[0-9]+$ ]] && (( cfg_stale > 0 )); then
     STALE_SECS="$cfg_stale"
   fi

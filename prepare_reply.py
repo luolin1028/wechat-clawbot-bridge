@@ -49,7 +49,7 @@ CONFIG = os.path.join(BRIDGE_DIR, "bridge_config.json")
 # stranded message wait 10 minutes). A live worker refreshes its own mark
 # every worker_touch_secs, so the window only has to be comfortably
 # longer than that plus the longest single blocking tool call.
-DEFAULT_STALE_SECS = 240
+DEFAULT_STALE_SECS = 120  # fallback only; bridge_config.json wins
 
 
 def load_stale_secs():
