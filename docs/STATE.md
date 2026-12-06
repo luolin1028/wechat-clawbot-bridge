@@ -364,6 +364,30 @@ notifications are sent directly by the main agent via
   freshness). No agent is woken unless something actually needs
   one. Remaining agent-waking schedules are hourly / daily only.
 
+### State audit 2026-12-06 17:20 CST (what the repo can and cannot prove)
+
+- The repo has **no `.state/` directory and no runtime artifacts**:
+  `bridge.log`, `cursor.json`, `replies.jsonl`, `sending.json`,
+  `acked.json`, `worker_times.jsonl`, `serve.log` are all gitignored, so
+  the only runtime evidence in-tree is this document plus README numbers.
+  Claims that need those files (does the cursor really advance? did an ack
+  get lost?) cannot be confirmed from the repo; they are code-path
+  conclusions, not observations.
+- `.serve.lock` (added with the single-instance lock) was **not** in
+  `.gitignore`; fixed, otherwise a PID-bearing lock file could be
+  committed by accident.
+- Serve deaths are now **mostly explained**: machine swaps about every
+  2 h (SIGTERM, `/etc` wiped; outages 11:52-13:16 and 13:57) plus
+  server-side `getUpdates` storms (403, "Remote end closed connection",
+  caught and retried every 1-2 min with a fresh heartbeat at 16:47). What
+  is left unexplained is an occasional exit with no traceback and no
+  signal record.
+- Single-instance lock must **wait, not exit**: this log already records
+  that a SIGTERM-ed serve keeps running until its current long poll
+  returns, so "a restart briefly runs two serves". An immediate-exit lock
+  would leave nothing running for up to one watchdog tick. The lock now
+  waits up to 95 s (one 70 s poll plus slack) for the old pid to drain.
+
 ### Unsolved
 
 - **`getUpdates` "Remote end closed connection without response"
