@@ -56,7 +56,7 @@
 
 ## 五、验证
 
-    python3 tests/test_contract.py     # 59 项，全绿
+    python3 tests/test_contract.py     # 62 项，全绿
     python3 -m py_compile send_replies.py
 
 新增 4 项：
@@ -90,3 +90,38 @@
    要彻底解决需要给每次运行一个 boot-id/start-time 身份，属于额外机制，未在本轮引入。
 2. **`unconfirmed_sends.jsonl` 无轮转**：只在真正丢失时写入，量极小，未加清理。
 3. **语音/文件/视频入站**：仍缺，且类型号 3/4/5 未经真机核实。
+
+---
+
+## 八、接续评审（9923661）与第五个缺口
+
+`9923661`（2026-12-06 20:42）在我的 5112699 之上补了两处，**两处都成立**：
+
+1. **队列写回会吞并新入队**：我原来的 `atomic_write(MEDIA_RETRY, kept)` 用的是轮次开始时的快照，
+   发送一条媒体最长 360 秒，期间别的进程新入队的行会被整文件覆盖抹掉。改为
+   `save_media_retry_merged()`：在 `.state.lock` 下按 `(message_id, kind, media_cmd)` 与磁盘现状合并，
+   只删除本轮已结算的行。
+2. **非终态失败行被静默删除**：我原来的 `requeue = [r for r in requeue if r["message_id"] not in mixed]`
+   把同一条消息的 ack/status 也一并移出，既不入队也不回 `replies.jsonl`，与
+   `retry_parkable()` 文档里写的“留在 replies、下一轮因 processed 跳过”不一致。改为
+   `split_retry_rows()`，只移出入队的行。
+
+### 第五个缺口：被他人认领的行会被“复活”，导致重复发图
+
+合并写回引入了一个新副作用。`drain_media_retry()` 会把“被另一个活进程认领、本轮跳过”的条目也放进
+`kept`；而 `kept` 是合并的输入。于是：
+
+1. A 进程扫描队列，发现 x1 已被 B 认领（B 正在发这张图），把 x1 放进 `kept`；
+2. B 发送成功，按自己的结算把 x1 从磁盘删除；
+3. A 收尾合并时把 x1 从 `kept` 又写回队列 → x1 复活；
+4. 下一次 drain 再发一次同一张图。
+
+这正是本项目唯一禁止的错误（重复回复）。复现已验证：旧实现下队列变成 `['x1','x2']`，修复后 `['x2']`。
+
+**修复：** 认领在外的条目只报告、不回写。`busy_ids` 单独统计用于输出，`kept` 只装本轮真正处理过的行；
+磁盘上属于别人的记录原样保留，别人结算后就不会被我们重新造出来。
+
+**回归测试：** `test_busy_retry_entry_is_not_resurrected`——在 send 回调里模拟对方发完并删除，
+断言本进程收尾后该行不在队列里。回退修复后该测试失败（已实测），修复后通过。
+
+验证：`python3 tests/test_contract.py` → **62 项全绿**。

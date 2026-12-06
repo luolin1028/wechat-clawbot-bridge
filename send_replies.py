@@ -500,8 +500,12 @@ def drain_media_retry(lookup, send=None, claim=False):
     settled = []
     # Lines another live run is retrying stay queued without counting an
     # attempt: nothing was tried, and counting would burn the 3-attempt
-    # budget on a race.
-    kept.extend(busy)
+    # budget on a race. They must NOT go into `kept`: that list is the merge
+    # input, so re-listing an entry the owner has already sent and removed
+    # from disk would put it back and the next drain would send the same
+    # image twice (2026-12-06, reproduced). Report them, leave the disk
+    # record alone.
+    busy_ids = [str(e["message_id"]) for e in busy]
     for e in entries:
         if not isinstance(e, dict) or not e.get("message_id"):
             continue
@@ -550,7 +554,7 @@ def drain_media_retry(lookup, send=None, claim=False):
                          "attempts; see %s\n"
                          % (len(dropped), MEDIA_RETRY_MAX_ATTEMPTS,
                             UNCONFIRMED))
-    return sent_ids, [e["message_id"] for e in kept], dropped
+    return sent_ids, [str(e["message_id"]) for e in kept] + busy_ids, dropped
 
 
 def schedule_media_retry(delay=None):

@@ -854,6 +854,28 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertEqual(kept, ["m10"])   # still queued, not counted as an attempt
         self.assertEqual(self.sr.load_media_retry()[0]["attempts"], 0)
 
+    def test_busy_retry_entry_is_not_resurrected(self):
+        """A line another sender completed must not come back as a duplicate."""
+        self.sr.queue_media_retry(self._parked("m13"), rc=2)
+        self.sr.queue_media_retry(self._parked("m14"), rc=2)
+        self.sr.claim_media_retry_entries(
+            [e for e in self.sr.load_media_retry() if e["message_id"] == "m13"])
+
+        def send(row, contact):
+            if row["message_id"] == "m14":
+                # meanwhile the owner of m13 finished and removed it
+                write(self.tmp / "media_retry.jsonl",
+                      [e for e in self.sr.load_media_retry()
+                       if e["message_id"] != "m13"])
+            return 2
+
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m13": ("u", "t"), "m14": ("u", "t")}, send=send, claim=True)
+        ids = [e["message_id"] for e in self.sr.load_media_retry()]
+        self.assertNotIn("m13", ids)      # settled elsewhere: not resurrected
+        self.assertIn("m14", ids)         # our own failure stays queued
+        self.assertIn("m13", kept)        # still reported as pending/in flight
+
     def test_media_retry_no_contact_gives_up_after_max(self):
         self.sr.queue_media_retry(self._parked("m11"), rc=2)
         for _ in range(self.sr.MEDIA_RETRY_MAX_ATTEMPTS - 1):
