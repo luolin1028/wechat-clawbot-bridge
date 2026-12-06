@@ -389,28 +389,3 @@ notifications are sent directly by the main agent via
   Fix by keying by user id if typing is ever re-enabled. Typing
   stays disabled per user request (it never showed on the user's
   side).
-- **Gemini key cannot be handed to opencode.** The key lives in
-  the secure vault and cannot be read back; the connector doc
-  states it must not be given to opencode. Reviews stay via the
-  `gemini_call.py` helper, default `gemini-3.5-flash-lite`.
-
-### New (2026-12-06)
-
-- **opencode moved to Hoody (2026-12-06 16:32).** opencode v2.4.3
-  with its config copied to the Hoody machine, systemd service
-  `opencode.service` autostart, bound to 127.0.0.1:4096. Tested
-  1+1=2 and 2+2=4 in about 17-23 s. Local calls go via
-  `ask-hoody-opencode.sh` over SSH to Hoody; no opencode runs
-  locally now. The serve password is regenerated on every start
-  and read from the serve log; the password in `service.json` is
-  stale and must not be used.
-- **opencode default changed (2026-12-06 16:38).** The default
-  model is now opencode's own free DeepSeek
-  (`opencode/deepseek-v4.1-flash-free`); TokenRouter is the backup.
-  GPT (`xingchi/gpt-6.1-sol`) is configured on Hoody opencode and
-  verified 1+1=2. The old default is backed up on Hoody at
-  `/root/opencode_ask.py.bak-20261206-tokenrouter`, so the change
-  is revertible.
-- **Cloady merged subscription source expired (2026-12-06
-  16:44).** The merged subscription falls back to Hoody-only
-  nodes until a new source is added.
