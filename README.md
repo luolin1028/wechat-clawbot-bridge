@@ -6,6 +6,10 @@
 
 协议：腾讯官方 openclaw-weixin（iLink），见 [Tencent/openclaw-weixin](https://github.com/Tencent/openclaw-weixin)。发图/正在输入部分参考了 [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge)。
 
+> **一句话安装**：把这句话发给你的 Muse：帮我用 wechat-clawbot-bridge 把微信接进来：https://github.com/luolin1028/wechat-clawbot-bridge
+>
+> Muse 会按仓库里的 [AGENTS.md](AGENTS.md) 自己装好，你只需要扫一次二维码。
+
 ## 现在能跑通什么
 
 - `bridge.py serve` 长轮询收微信消息，写入 `inbox.jsonl`
