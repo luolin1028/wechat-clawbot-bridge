@@ -64,6 +64,9 @@ CLAIM_TTL_SECS = 420   # floor: covers one 360 s media send plus slack
 MAX_CLAIM_TTL_SECS = 1800  # same ceiling reply_and_linger.py uses
 JOURNAL = os.path.join(BRIDGE_DIR, "sending_lines.jsonl")
 UNCONFIRMED = os.path.join(BRIDGE_DIR, "unconfirmed_sends.jsonl")
+MEDIA_RETRY = os.path.join(BRIDGE_DIR, "media_retry.jsonl")
+MEDIA_RETRY_MAX_ATTEMPTS = 3
+MEDIA_RETRY_DELAY = 90
 
 # Non-terminal kinds: sending them must never close the message.
 KIND_RANK = {"ack": 0, "status": 1, "final": 2}
@@ -229,6 +232,142 @@ def recover_journal(now=None):
     return lost
 
 
+def send_line(r, contact):
+    """Run one send for a claimed line; returns the bridge exit code.
+
+    0 = definitely sent, 3 = delivery unknown (treat as sent, never
+    retried), anything else = definitely not sent.
+    """
+    to, token = contact
+    media_cmd = r.get("media_cmd")
+    if media_cmd:
+        cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), media_cmd,
+               "--to", to, "--context", token, "--file", r["media_path"]]
+    else:
+        cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), "send",
+               "--to", to, "--context", token, "--text", r["text"]]
+    try:
+        timeout = SEND_TIMEOUT_MEDIA if media_cmd else SEND_TIMEOUT_TEXT
+        proc = subprocess.run(cmd, cwd=BRIDGE_DIR, capture_output=True,
+                              text=True, timeout=timeout)
+        return proc.returncode
+    except (subprocess.SubprocessError, OSError):
+        return -1
+
+
+def load_media_retry():
+    entries = load_json(MEDIA_RETRY, [])
+    return entries if isinstance(entries, list) else []
+
+
+def queue_media_retry(rows, rc=None):
+    """Park a composed line that failed *after* part of the reply went out.
+
+    It must not go back into replies.jsonl: that file means "this message
+    still needs an answer", so re-queuing there makes the next worker
+    compose the whole reply again and the delivered part is repeated. The
+    retry queue is send-only: same line, no new composition, no hooks.
+    """
+    entries = load_media_retry()
+    index = {}
+    for e in entries:
+        if isinstance(e, dict) and e.get("message_id"):
+            index[(str(e["message_id"]), e.get("kind"),
+                   e.get("media_cmd"))] = e
+    now = int(time.time())
+    for r in rows:
+        key = (str(r["message_id"]), r.get("kind"), r.get("media_cmd"))
+        e = index.get(key)
+        if e is None:
+            e = {"message_id": str(r["message_id"]), "kind": r.get("kind"),
+                 "text": r.get("text", ""), "media_cmd": r.get("media_cmd"),
+                 "media_path": r.get("media_path"), "attempts": 0,
+                 "first_ts": now}
+            entries.append(e)
+            index[key] = e
+        e["last_rc"] = rc
+        e["last_ts"] = now
+    atomic_write(MEDIA_RETRY, entries)
+    return entries
+
+
+def drain_media_retry(lookup, send=None):
+    """Retry parked lines; give up visibly after MEDIA_RETRY_MAX_ATTEMPTS.
+
+    Returns (sent_ids, kept_ids, dropped). A dropped line is appended to
+    unconfirmed_sends.jsonl and named on stderr: the user got the rest of
+    the reply, this part never arrived, and we say so instead of looping.
+    """
+    send = send or send_line
+    entries = load_media_retry()
+    if not entries:
+        return [], [], []
+    sent_ids, kept, dropped = [], [], []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("message_id"):
+            continue
+        mid = str(e["message_id"])
+        contact = lookup.get(mid)
+        if not contact or not contact[0] or not contact[1]:
+            e["attempts"] = int(e.get("attempts") or 0) + 1
+            kept.append(e)
+            continue
+        rc = send(e, contact)
+        journal_append([{"ckey": "%s|retry" % mid, "at": int(time.time()),
+                         "state": {0: "sent", 3: "unknown"}.get(rc, "failed")}])
+        if rc in (0, 3):
+            sent_ids.append(mid)
+            continue
+        e["attempts"] = int(e.get("attempts") or 0) + 1
+        e["last_rc"] = rc
+        e["last_ts"] = int(time.time())
+        if e["attempts"] >= MEDIA_RETRY_MAX_ATTEMPTS:
+            dropped.append(e)
+        else:
+            kept.append(e)
+    atomic_write(MEDIA_RETRY, kept)
+    if dropped:
+        try:
+            with open(UNCONFIRMED, "a", encoding="utf-8") as f:
+                for e in dropped:
+                    f.write(json.dumps(dict(e, state="media-dropped"),
+                                       ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass
+        sys.stderr.write("WARNING: %d media line(s) never went out after %d "
+                         "attempts; see %s\n"
+                         % (len(dropped), MEDIA_RETRY_MAX_ATTEMPTS,
+                            UNCONFIRMED))
+    return sent_ids, [e["message_id"] for e in kept], dropped
+
+
+def schedule_media_retry(delay=None):
+    """Fire one detached retry so a parked line is not waiting on traffic.
+
+    One hop only: the child runs with SEND_RETRY_SCHEDULED=1 and therefore
+    never schedules another, so a permanently failing line cannot become a
+    loop. Attempts are capped in drain_media_retry anyway.
+    """
+    if os.environ.get("SEND_RETRY_SCHEDULED"):
+        return False
+    if not os.path.exists(MEDIA_RETRY):
+        return False
+    delay = MEDIA_RETRY_DELAY if delay is None else delay
+    env = dict(os.environ, SEND_RETRY_SCHEDULED="1")
+    script = os.path.join(BRIDGE_DIR, "send_replies.py")
+    try:
+        subprocess.Popen(
+            ["sh", "-c", "sleep %d; exec python3 %s" % (delay, script)],
+            cwd=BRIDGE_DIR, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
 def line_key(obj):
     """(message_id, kind, media kind) for a replies.jsonl object."""
     if not isinstance(obj, dict):
@@ -270,6 +409,10 @@ def main():
                                         e.get("context_token", ""))
     except FileNotFoundError:
         pass
+
+    # Parked media lines are retried here, before new claims: they belong
+    # to replies the user already received in part.
+    retried, retry_kept, retry_dropped = drain_media_retry(lookup)
 
     # Claim the lines under the lock: dedupe, drop already-processed,
     # drop acks already confirmed (acked.json), drop anything another
@@ -380,22 +523,7 @@ def main():
                 # re-queuing it would just loop forever. Drop it.
                 ack_failed.append(mid)
             continue
-        to, token = contact
-        if r.get("media_cmd"):
-            cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), r["media_cmd"],
-                   "--to", to, "--context", token, "--file", r["media_path"]]
-        else:
-            cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), "send",
-                   "--to", to, "--context", token, "--text", r["text"]]
-        try:
-            timeout = (SEND_TIMEOUT_MEDIA if r.get("media_cmd")
-                       else SEND_TIMEOUT_TEXT)
-            proc = subprocess.run(
-                cmd, cwd=BRIDGE_DIR, capture_output=True, text=True,
-                timeout=timeout)
-            rc = proc.returncode
-        except (subprocess.SubprocessError, OSError):
-            rc = -1
+        rc = send_line(r, contact)
         journal_append([{"ckey": r.get("ckey"), "at": int(time.time()),
                          "state": {0: "sent", 3: "unknown"}.get(rc, "failed")}])
         if kind == "final":
@@ -438,20 +566,26 @@ def main():
         # because every later run skips a message id in processed.json.
         failed_set = set(failed)
         delivered_any = set(sent + unknown)  # at least one terminal line out
-        closed = delivered_any - failed_set  # every terminal line out
+        # Close every message that delivered *something*. Leaving a mixed
+        # failure unprocessed was the old behaviour, and it lost twice: the
+        # hook only counts a processing mark as fresh for stale_secs (120),
+        # so a rescue worker came back with a full recompose and the text
+        # the user already had went out again; meanwhile the re-queued media
+        # line sat in replies.jsonl with nothing to trigger it. A closed
+        # message never touches the conversation again; its unsent line goes
+        # to the media retry queue, which only re-sends that exact line.
+        closed = set(delivered_any)
+        mixed = failed_set & delivered_any
+        pure_failed = failed_set - delivered_any
         for mid in closed:
             if mid not in processed_set:
                 processed.append(mid)
                 processed_set.add(mid)
             processing.pop(mid, None)
-        for mid in failed_set:
-            # Pure failure: drop the in-progress mark so the next wake
-            # retries it. Mixed failure (part of the reply already went
-            # out): keep the mark so the owner (or a rescue after the stale
-            # window) retries only the failed line via replies.jsonl
-            # instead of recomposing the part the user already received.
-            if mid not in delivered_any:
-                processing.pop(mid, None)
+        for mid in pure_failed:
+            # Nothing went out: drop the in-progress mark so the next wake
+            # composes the whole reply again from replies.jsonl.
+            processing.pop(mid, None)
         # Release this run's sending claims (sent/unknown/failed alike:
         # a failed send must be claimable again by the next run).
         sending = load_json(SENDING, {})
@@ -479,6 +613,13 @@ def main():
                          if isinstance(e, dict)
                          and str(e.get("message_id")) not in processed_set]
             atomic_write(TO_REPLY, remaining)
+        # A mixed failure must not go back into replies.jsonl (that means
+        # "still needs an answer" and would re-compose the delivered part);
+        # it goes to the retry queue only.
+        retry_rows = [r for r in requeue if r["message_id"] in mixed]
+        requeue = [r for r in requeue if r["message_id"] not in mixed]
+        if retry_rows:
+            queue_media_retry(retry_rows)
         # Re-queue ack/status lines that definitely did not go out.
         if requeue:
             pending = set()
@@ -502,10 +643,18 @@ def main():
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
 
+    if retry_rows:
+        schedule_media_retry()
     print(json.dumps({"sent": sent, "unknown": unknown,
                       "failed": failed, "skipped": skipped,
                       "ack_sent": ack_sent, "ack_failed": ack_failed,
-                      "unconfirmed": [r.get("message_id") for r in lost]},
+                      "unconfirmed": [r.get("message_id") for r in lost],
+                      "media_retried": retried,
+                      "media_retry_pending": retry_kept,
+                      "media_dropped": [e.get("message_id")
+                                        for e in retry_dropped],
+                      "media_requeued": [r["message_id"]
+                                         for r in retry_rows]},
                      ensure_ascii=False))
     return 0
 

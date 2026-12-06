@@ -392,9 +392,18 @@ class ConfirmedDefectRegressionTests(unittest.TestCase):
             "message_id": mid, "from_user_id": "u1",
             "context_token": "t" + mid, "text": "hi", "ts": int(time.time())})
 
-    def test_mixed_media_failure_does_not_close_message(self):
-        """Text delivered + image failed must not mark the message
-        processed; the image stays retryable and the task stays queued."""
+    def test_mixed_media_failure_closes_message_and_parks_media(self):
+        """Text delivered + image failed: close the message and park the
+        line in media_retry.jsonl.
+
+        The previous policy kept the message open so the image stayed
+        retryable, but the hook only treats a processing mark as fresh for
+        stale_secs (120 s); after that a rescue worker recomposed the reply
+        and the text the user already had went out again, while the
+        re-queued image line had nothing to trigger it. A closed message
+        never comes back to the conversation, and the retry queue re-sends
+        that one line only.
+        """
         self.seed_message("m1")
         self.out_json(self.run_py("prepare_reply.py"))
         append_jsonl(self.tmp / "replies.jsonl",
@@ -403,21 +412,25 @@ class ConfirmedDefectRegressionTests(unittest.TestCase):
                      {"message_id": "m1", "image": "/tmp/x.png"})
         data = self.out_json(self.run_py(
             "send_replies.py",
-            env={"RC_SEND": "0", "RC_SEND_IMAGE": "2"}))
+            env={"RC_SEND": "0", "RC_SEND_IMAGE": "2",
+                 "SEND_RETRY_SCHEDULED": "1"}))
         self.assertEqual(data["sent"], ["m1"])
         self.assertEqual(data["failed"], ["m1"])
-        self.assertNotIn("m1", load(self.tmp / "processed.json", []))
-        self.assertTrue(any(e["message_id"] == "m1"
-                            for e in load(self.tmp / "to_reply.json")))
-        self.assertIn("m1", load(self.tmp / "processing.json", {}))
-        pending = (self.tmp / "replies.jsonl").read_text().strip()
-        self.assertIn('"image"', pending)  # failed line re-queued
+        self.assertEqual(data["media_requeued"], ["m1"])
+        self.assertIn("m1", load(self.tmp / "processed.json", []))
+        self.assertEqual(load(self.tmp / "to_reply.json", []), [])
+        self.assertEqual((self.tmp / "replies.jsonl").read_text().strip(), "")
+        parked = load(self.tmp / "media_retry.jsonl", [])
+        self.assertEqual([e["media_cmd"] for e in parked], ["send-image"])
+        self.assertEqual(parked[0]["attempts"], 0)
 
-        # The retry sends only the image and then closes the message.
+        # A later run retries exactly that line, not the whole reply.
         data2 = self.out_json(self.run_py(
             "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
-        self.assertEqual(data2["sent"], ["m1"])
-        self.assertIn("m1", load(self.tmp / "processed.json"))
+        self.assertEqual(data2["media_retried"], ["m1"])
+        self.assertEqual(load(self.tmp / "media_retry.jsonl", []), [])
+        calls = (self.tmp / "calls.jsonl").read_text().splitlines()
+        self.assertTrue(any("send-image" in c for c in calls))
         self.assertEqual(load(self.tmp / "to_reply.json"), [])
 
     def test_corrupt_processed_refuses_instead_of_replaying(self):
@@ -734,9 +747,10 @@ class SendDurabilityTests(unittest.TestCase):
         import send_replies  # noqa: E402
         self.sr = send_replies
         self._saved = {n: getattr(send_replies, n)
-                       for n in ("JOURNAL", "UNCONFIRMED")}
+                       for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY")}
         send_replies.JOURNAL = str(self.tmp / "sending_lines.jsonl")
         send_replies.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
+        send_replies.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
 
     def tearDown(self):
         for name, value in self._saved.items():
@@ -781,6 +795,57 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertEqual(json.loads(lines[0])["message_id"], "m1")
         # Reported once, not on every later run.
         self.assertEqual(self.sr.recover_journal(now + 60), [])
+
+    def _parked(self, mid="m8"):
+        return [{"message_id": mid, "kind": "final",
+                 "media_cmd": "send-image", "media_path": "/tmp/%s.png" % mid,
+                 "text": ""}]
+
+    def test_media_retry_queue_merges_duplicates(self):
+        self.sr.queue_media_retry(self._parked("m9"), rc=2)
+        self.sr.queue_media_retry(self._parked("m9"), rc=-1)
+        entries = self.sr.load_media_retry()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["attempts"], 0)
+        self.assertEqual(entries[0]["last_rc"], -1)
+
+    def test_media_retry_success_clears_queue(self):
+        self.sr.queue_media_retry(self._parked("m7"), rc=2)
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m7": ("u1", "t7")}, send=lambda r, c: 0)
+        self.assertEqual(sent, ["m7"])
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped, [])
+        self.assertEqual(self.sr.load_media_retry(), [])
+
+    def test_media_retry_gives_up_visibly(self):
+        self.sr.queue_media_retry(self._parked("m8"), rc=2)
+        lookup = {"m8": ("u1", "t8")}
+        for _ in range(self.sr.MEDIA_RETRY_MAX_ATTEMPTS - 1):
+            sent, kept, dropped = self.sr.drain_media_retry(
+                lookup, send=lambda r, c: 2)
+            self.assertEqual(sent, [])
+            self.assertEqual(len(kept), 1)
+        sent, kept, dropped = self.sr.drain_media_retry(
+            lookup, send=lambda r, c: 2)
+        self.assertEqual([e["message_id"] for e in dropped], ["m8"])
+        self.assertEqual(kept, [])
+        self.assertEqual(self.sr.load_media_retry(), [])
+        lines = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["state"], "media-dropped")
+
+    def test_schedule_media_retry_has_one_hop_guard(self):
+        self.sr.queue_media_retry(self._parked("m6"), rc=2)
+        saved = os.environ.get("SEND_RETRY_SCHEDULED")
+        os.environ["SEND_RETRY_SCHEDULED"] = "1"
+        try:
+            self.assertFalse(self.sr.schedule_media_retry(delay=0))
+        finally:
+            if saved is None:
+                os.environ.pop("SEND_RETRY_SCHEDULED", None)
+            else:
+                os.environ["SEND_RETRY_SCHEDULED"] = saved
 
     def test_recover_journal_ignores_live_claim(self):
         now = int(time.time())

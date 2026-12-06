@@ -407,6 +407,35 @@ notifications are sent directly by the main agent via
   loss. **This is the remaining exactly-once gap; closing it needs a
   server-side idempotency key, which iLink does not expose.**
 
+### Mixed-failure policy 2026-12-06 19:0x CST (decided, was ambiguous)
+
+What used to happen: text delivered, image failed. The message stayed
+unprocessed and the image line went back into `replies.jsonl` so it stayed
+retryable. Two holes: the hook only treats a `processing` mark as fresh for
+`stale_secs` (120 s), so a rescue worker recomposed the whole reply and the
+text the user already had went out again; and nothing triggered a send for
+the re-queued line (only a worker run does), so the image could wait
+indefinitely.
+
+Decision: **close the message and park the line in `media_retry.jsonl`.**
+- A message with at least one delivered terminal line is marked processed,
+  so the conversation is never re-opened for it and the delivered part can
+  never be re-sent. Duplicates are the one thing the contract forbids;
+  silence is bad but recoverable.
+- The unsent line is retried from the queue, which re-sends that exact line,
+  never a recomposition. It is drained at the start of every send run, plus
+  one detached retry 90 s later (`SEND_RETRY_SCHEDULED=1` in the child, so it
+  never schedules another — one hop, no loop).
+- After `MEDIA_RETRY_MAX_ATTEMPTS` (3) the line is appended to
+  `unconfirmed_sends.jsonl` with `state=media-dropped` and named on stderr:
+  a visible loss instead of an endless retry.
+- Pure failure (nothing delivered) keeps the old behaviour: unprocessed,
+  line back in `replies.jsonl`, next wake composes the reply again.
+
+Why not the other way round (keep it open, rely on the re-queue): that is
+what the 120 s window defeats — a rescue worker recomposes, which is a
+duplicate the user sees, and the re-queued line still has no trigger.
+
 ### Unsolved
 
 - **`getUpdates` "Remote end closed connection without response"
