@@ -1,0 +1,50 @@
+[Unit]
+# bridge.py serve as a real service instead of a hook-runtime wake-up.
+# Why: the only scheduler today is the hook runtime, which was observed
+# polling every 15-36 minutes and left serve down for that whole window.
+# The live box also reports serve exiting roughly every two hours (53
+# "serve starting" lines in bridge.log) with no FATAL traceback and no
+# signal record, so the restart loop matters more than the root cause:
+# systemd brings it back in 5 s instead of waiting for the next tick.
+Description=WeChat ClawBot bridge (ilink long-poll serve for Muse)
+Documentation=file://%h/workspace/wechat-clawbot-bridge/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+# %h is the service user's home; User= must be changed to the account that
+# owns the bridge directory (the same account the hook runtime runs as).
+User=muse
+WorkingDirectory=%h/workspace/wechat-clawbot-bridge
+ExecStart=/usr/bin/python3 %h/workspace/wechat-clawbot-bridge/bridge.py serve
+# bridge.py calls sd_notify("READY=1") when the poll loop is entered and
+# sd_notify("WATCHDOG=1") on every serve_heartbeat_secs beat (60 s). Two
+# missed beats = dead or hung process, and systemd restarts it itself
+# instead of waking a worker to do it.
+WatchdogSec=120
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+# Never key restarts off `pgrep -f bridge.py serve` (the hook watchdog did
+# that): PID reuse can match an unrelated process and kill it.
+KillMode=mixed
+StandardOutput=append:%h/workspace/wechat-clawbot-bridge/serve.log
+StandardError=append:%h/workspace/wechat-clawbot-bridge/serve.log
+Environment=PYTHONUNBUFFERED=1
+
+# Hardening: serve reads auth.json/.env and only writes inside the bridge dir.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/workspace/wechat-clawbot-bridge
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
