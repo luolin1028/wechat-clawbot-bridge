@@ -25,11 +25,14 @@ Design notes (see STATE.md):
 """
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
 import random
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -126,6 +129,11 @@ def log_heartbeat():
     log("heartbeat pid=%d rss_kb=%s cgroup_oom_kill=%s"
         % (os.getpid(), "n/a" if rss is None else rss,
            "n/a" if oom is None else oom))
+    # The same beat drives systemd's WatchdogSec: one liveness signal, two
+    # consumers, so the log and the supervisor can never disagree.
+    _sd_notify("WATCHDOG=1")
+    _sd_notify("STATUS=serving pid=%d rss_kb=%s"
+               % (os.getpid(), "n/a" if rss is None else rss))
 
 
 def _beat_if_due(last, secs):
@@ -136,6 +144,145 @@ def _beat_if_due(last, secs):
     return last
 
 
+MIN_FREE_MB = 50
+REPLIES_FILE = os.path.join(BASE_DIR, "replies.jsonl")
+SEND_LOG = os.path.join(BASE_DIR, "send.log")
+SEND_REPLIES = os.path.join(BASE_DIR, "send_replies.py")
+STATE_LOCK = os.path.join(BASE_DIR, ".state.lock")
+ACK_TEXT = "已收到指令，正在唤醒 Muse。"
+def _cfg_bool(key, default=True):
+    """Read a boolean from bridge_config.json, falling back quietly."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            val = json.load(f).get(key, default)
+        return bool(val)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return default
+def _free_mb(path=BASE_DIR):
+    """Free space on the filesystem holding path, in MiB, or None."""
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize // (1024 * 1024)
+    except (OSError, AttributeError):
+        return None
+def check_disk_space():
+    """Probe free space once at startup and say so in the log.
+    A full disk is one of the few ways to stop serve from writing
+    inbox.jsonl while every other health signal still looks fine, so the
+    number belongs in the log before the first message arrives.
+    """
+    free = _free_mb()
+    if free is None:
+        log("disk probe unavailable; continuing")
+        return None
+    if free < MIN_FREE_MB:
+        log("WARNING low disk: %d MiB free (< %d MiB); inbox writes may fail"
+            % (free, MIN_FREE_MB))
+    else:
+        log("disk free %d MiB" % free)
+    return free
+def _with_retry(what, fn, attempts=4, base_delay=0.5):
+    """Run fn(), retrying OSError with exponential backoff; never raise.
+    serve still exits about every two hours on the live box, but with
+    FATAL 0 in bridge.log and no signal record, so a Python OSError is no
+    longer the leading theory. These writes stay guarded anyway: an
+    unguarded open().write()/save_json() in the poll loop is the one
+    failure mode that would show up as a quiet death, and the guard costs
+    nothing when the disk is healthy.
+    """
+    delay = base_delay
+    for attempt in range(1, attempts + 1):
+        try:
+            fn()
+            return True
+        except OSError as e:
+            log("%s failed (attempt %d/%d): %s" % (what, attempt, attempts, e))
+            if attempt >= attempts:
+                return False
+            time.sleep(delay)
+            delay *= 2
+    return False
+def append_inbox_entry(entry):
+    """Append one inbox line, flushed to disk, with a bounded retry."""
+    def _write():
+        with open(INBOX_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    return _with_retry("inbox append", _write)
+def save_cursor(state):
+    """Persist the getUpdates cursor without letting a bad disk kill serve."""
+    return _with_retry("cursor save", lambda: save_json(CURSOR_FILE, state))
+def _sd_notify(message):
+    """Send a systemd notification datagram; no-op when not under systemd.
+    Type=notify needs READY=1 once and WATCHDOG=1 every WatchdogSec,
+    otherwise systemd restarts a healthy serve. Outside systemd
+    NOTIFY_SOCKET is unset and this returns False silently.
+    """
+    sock = os.environ.get("NOTIFY_SOCKET", "")
+    if not sock:
+        return False
+    try:
+        if sock.startswith("@"):
+            sock = "\0" + sock[1:]
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            s.connect(sock)
+            s.sendall(message.encode("utf-8"))
+        finally:
+            s.close()
+        return True
+    except OSError as e:
+        log("sd_notify failed: %s" % e)
+        return False
+def _append_locked(path, line):
+    """Append one line under the shared .state.lock, fsynced.
+    send_replies.py truncates replies.jsonl while holding this lock; an
+    unlocked append can land between its read and its truncate and vanish.
+    """
+    fd = os.open(STATE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+_last_ack_spawn = 0.0
+def enqueue_ack(mid):
+    """Queue the "received" ack the moment the message lands in inbox.
+    The ack used to be written by the inbox hook, whose floor is one 5 s
+    poll tick (measured ~8 s end to end on the live box); doing it here
+    removes that wait. acked.json in send_replies.py keeps this from ever
+    duplicating an ack.
+    """
+    line = json.dumps({"message_id": str(mid), "kind": "ack",
+                       "text": ACK_TEXT}, ensure_ascii=False)
+    return _with_retry("ack enqueue", lambda: _append_locked(REPLIES_FILE, line),
+                       attempts=2)
+def trigger_sender():
+    """Fire-and-forget send_replies.py so the ack leaves now, not next tick.
+    Throttled: a burst of messages must not fork one sender per message.
+    """
+    global _last_ack_spawn
+    now = time.time()
+    if now - _last_ack_spawn < 1.0:
+        return False
+    _last_ack_spawn = now
+    try:
+        with open(SEND_LOG, "a", encoding="utf-8") as out:
+            subprocess.Popen([sys.executable, SEND_REPLIES], cwd=BASE_DIR,
+                             stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        return True
+    except OSError as e:
+        log("ack sender launch failed: %s" % e)
+        return False
 def load_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:
@@ -317,12 +464,16 @@ def cmd_serve(args):
     cursor = state.get("get_updates_buf", "")
     seen = set(state.get("seen_ids", []))
     log("serve starting; pid=%d base=%s" % (os.getpid(), base))
+    check_disk_space()
     try:
         post(base, "/ilink/bot/msg/notifystart", {"base_info": base_info()}, token=token, timeout=15)
     except Exception as e:
         log("notifyStart failed (continuing): %s" % e)
+    _sd_notify("READY=1")
+    _sd_notify("STATUS=serving owner=%s" % (owner or "any"))
     log("serving; owner=%s pid=%d" % (owner, os.getpid()))
     hb_secs = _cfg_int("serve_heartbeat_secs", DEFAULT_HEARTBEAT_SECS)
+    ack_immediate = _cfg_bool("ack_immediate", True)
     last_heartbeat = time.time()
     backoff = 5
     while not stop_requested:
@@ -363,8 +514,8 @@ def cmd_serve(args):
             continue
         backoff = 5
         new_cursor = resp.get("get_updates_buf") or ""
-        if new_cursor:
-            cursor = new_cursor
+        # Only advance the server cursor once the batch is safely on disk.
+        advance_cursor = True
         fresh = 0
         for msg in resp.get("msgs") or []:
             mid = str(msg.get("message_id", "")) or msg.get("client_id", "")
@@ -406,12 +557,24 @@ def cmd_serve(args):
             }
             if image_paths:
                 entry["image_paths"] = image_paths
-            with open(INBOX_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            fresh += 1
+            if append_inbox_entry(entry):
+                fresh += 1
+                if ack_immediate and enqueue_ack(mid):
+                    trigger_sender()
+            else:
+                # Keep the server cursor where it is and forget the id, so
+                # the next poll re-delivers this message instead of losing
+                # it silently: a failed write must never look like success.
+                advance_cursor = False
+                seen.discard(mid)
+                log("inbox write failed for %s; will re-deliver" % mid)
         if fresh:
             log("queued %d new message(s)" % fresh)
-        save_json(CURSOR_FILE, {"get_updates_buf": cursor, "seen_ids": sorted(seen)[-1000:]}, mode=0o600)
+        if not advance_cursor:
+            log("not advancing cursor: batch is not fully in inbox.jsonl")
+            continue
+        save_cursor({"get_updates_buf": cursor,
+                     "seen_ids": sorted(seen)[-1000:]})
     try:
         post(base, "/ilink/bot/msg/notifystop", {"base_info": base_info()}, token=token, timeout=15)
     except Exception:
