@@ -20,9 +20,8 @@ models, no multi-model routing.
   (`make_qr.py`); otherwise show the user the `qrcode_img_content` URL.
 - A WeChat account the user can scan a QR code with. The account that
   scans becomes the bound owner: only that user is answered.
-- A Muse environment with the hook runtime (for the inbox hook), and
-  systemd as PID 1 (for serve supervision). Run `systemd-analyze verify`
-  on the unit before enabling it.
+- A Muse environment with the hook runtime (for the inbox hook). No
+  systemd needed: serve runs as a direct background process (see step 3).
 
 ## 2. Log in (human scans once)
 
@@ -37,20 +36,21 @@ python3 bridge.py status       # shows login state and queue counts
 `wait-login` polls up to ~280 s; if it reports NEED_VERIFYCODE, the user's
 phone shows digits — rerun with `--verify-code <digits>`.
 
-## 3. Start serve (systemd)
+## 3. Start serve (direct process)
 
 ```
-cp systemd/wechat-clawbot-serve.service /etc/systemd/system/
-systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/wechat-clawbot-serve.service
-systemctl enable --now wechat-clawbot-serve
-systemctl status wechat-clawbot-serve   # expect active (running)
+cd <bridge-dir>
+PYTHONUNBUFFERED=1 setsid nohup /usr/bin/python3 bridge.py serve >> serve.log 2>&1 < /dev/null &
 ```
 
-The unit runs serve as root from the bridge directory, `Type=notify` +
-`WatchdogSec=300`, `Restart=always`. If there is no systemd on the box,
-fall back to `setsid nohup python3 bridge.py serve >> serve.log 2>&1 &
-</dev/null` and keep the `wechat-clawbot-serve` hook watchdog enabled.
+Then set up a 1-minute watchdog (a cron job or equivalent) that checks
+the serve process is alive (`pgrep -f "bridge.py serve"`) and its
+heartbeat in `serve.log` is fresh (within ~2 min), and restarts it with
+the same command if not. Do not use systemd for serve: on ephemeral VMs
+the unit file in `/etc/systemd/system` is wiped on every machine
+replacement, and serve stays down until something reinstalls it. The
+`systemd/` unit is kept only as an optional alternative for stable
+servers where `/etc` persists.
 
 ## 4. Wire the inbox hook
 
@@ -59,8 +59,9 @@ Copy `hooks/wechat-clawbot-inbox.sh` to `~/hooks/scripts/` and
 5 s, runs `prepare_reply.py`, and wakes a worker. The worker prompt lives
 in the `.json` — read it before changing anything about replies.
 
-Do NOT enable the old `wechat-clawbot-serve` hook watchdog while systemd
-supervises serve: two supervisors can double-start serve.
+Do NOT enable the old `wechat-clawbot-serve` hook watchdog: serve is
+supervised by the 1-minute watchdog cron; two supervisors can
+double-start serve.
 
 ## 5. Verify
 
