@@ -4,5 +4,5 @@
   "worker_touch_secs": 60,
   "serve_heartbeat_secs": 60,
   "ack_immediate": true,
-  "_comment_ack": "ack_immediate=true 时 bridge.py serve 在消息落 inbox 的瞬间把 kind=ack 写进 replies.jsonl 并拉起 send_replies.py（省掉 hook 5 秒 tick）；设 false 可回退为只在 hook 里确认的旧行为。"
+  "_comment_ack": "ack_immediate=true 时 bridge.py serve 在消息落 inbox 的瞬间把 kind=ack 写进 replies.jsonl 并拉起 send_replies.py（省掉 hook 5 秒 tick）；设 false 直接关掉确认；本分支的 hook 已删 ack 段，没有可回退的旧 ack 路径。"
 }
