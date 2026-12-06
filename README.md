@@ -18,7 +18,7 @@
 - worker 回完 linger（闲 1800 秒 / 总共 60 分钟，2026-12-02 起上线测试），跟进消息走热路径；实测 worker 有时回完直接结束、不 linger，延长是否生效仍在观察
 - 发文字、发图/文件/视频（getuploadurl + AES-128-ECB + CDN 上传）
 - 防重复发送：跨进程 `sending.json` 认领 + 发送出口 0/2/3 契约（0 已发、2 确定未发可重试、3 送达未知不重试）
-- serve 由 systemd 监督（`Type=notify` + `WatchdogSec=300`，`Restart=always`，死了 5 秒内拉起；2026-12-06 上线），旧 hook 看门狗已停用
+- serve 直接以后台进程跑，由 1 分钟守望 cron 监督（进程没了或 2 分钟没心跳就拉起；2026-12-06 改用此方案——systemd 单元放 `/etc`，机器换机即被清掉），旧 hook 看门狗已停用
 - 超时常量集中在 `bridge_config.json`（`stale_secs` 240、`worker_touch_secs` 60、`serve_heartbeat_secs` 60），`prepare_reply.py`、hook、心跳共用，不再各写各的
 
 ## 架构
@@ -52,7 +52,7 @@ python3 bridge.py wait-login   # 等确认，保存 auth.json
 python3 bridge.py serve        # 长轮询收消息
 ```
 
-再配一个 hook（见 `hooks/`）：`wechat-clawbot-inbox`（收消息唤醒 worker）；`wechat-clawbot-serve`（serve 看门狗）已停用，监督交给 systemd。worker prompt 在 `hooks/wechat-clawbot-inbox.json` 里。
+再配一个 hook（见 `hooks/`）：`wechat-clawbot-inbox`（收消息唤醒 worker）；`wechat-clawbot-serve`（serve 看门狗）已停用，监督交给 1 分钟守望 cron。worker prompt 在 `hooks/wechat-clawbot-inbox.json` 里。
 
 ## 实测性能（2026-12-02–12-06，北京时间）
 
@@ -70,14 +70,14 @@ python3 bridge.py serve        # 长轮询收消息
 
 部署后实测（2026-12-02 15:10 真机测试）：ack 约 8 秒发出；wake→started 一次 7 秒、一次 67 秒。生产数据（2026-12-02–12-06，`worker_times.jsonl`：58 次 wake、52 组 wake/started 配对）：中位数 16 秒，17 组超过 40 秒，最长 914 秒。同一条消息（12-04 下午）在约 97 分钟里被反复救援唤醒，每 240 秒一次——worker 被单次长调用阻塞时刷不了心跳，`stale_secs=240` 照样判死。
 
-2026-12-06 11:30 部署 `fix/leftover-issues` 后验证（注入测试消息）：hook 约 6 秒唤醒，wake→started 6 秒，注入后 13 秒回复发出。部署后头三条真消息（11:36 前后）全部正常走通，其中一条 wake→started 仅 2 秒；serve 由 systemd 接管后暂无重启（NRestarts=0）。
+2026-12-06 11:30 部署 `fix/leftover-issues` 后验证（注入测试消息）：hook 约 6 秒唤醒，wake→started 6 秒，注入后 13 秒回复发出。部署后头三条真消息（11:36 前后）全部正常走通，其中一条 wake→started 仅 2 秒。2026-12-06 下午监督方式已改：11:52 与 13:57 两次换机把 `/etc` 下的 systemd 单元清掉、serve 各断 1 小时 20 分钟与 4 分钟，现改用直接后台进程加 1 分钟守望 cron，不再依赖 `/etc`。
 
 ## 瓶颈（按影响排序，都有证据）
 
 1. **Worker 冷启动 / 首轮**（仍在）：唤醒→发出 19–108s，占总耗时 73–92%。同一时段可 12s 可 108s。慢在运行时拉起 worker，不是发图、typing、提示词或发送的问题。`worker_times.jsonl` 打点已上线：wake→started 中位数 16 秒，约三分之一超过 40 秒，最长 914 秒（2026-12-02–12-06 生产数据）。单靠桥代码降不了这段时间。
 2. **微信 → 服务器 12–50s**（仍在，服务端，动不了）。用户从点发送到看到任何反馈，下限就是这段加处理时间。即时确认只能让“系统是否收到”变清楚，不能把绝对等待压到 12 秒以内。
 3. **Hook 轮询**：**已改为 5s**（轮询下限就是 5s）。
-4. **serve 频繁死亡**（死因未定）：2026-12-02 之前 17 次；部署新版后仍约每 2 小时死一次（`bridge.log` 里 53 次 `serve starting`，12-05 全天约每 2 小时一次）。死前最后一条常是 `getUpdates error: Remote end closed connection`（该错误本身会被捕获重试），随后无任何退出记录：新版运行以来 FATAL 0 条，信号日志仅 1 条（12-03 09:43 收到 SIGTERM 干净退出）；单次运行内 RSS 稳定（约 17–25 MB），OOM 计数读不到（`n/a`）。仍未定性。`fix/leftover-issues` 已合进 main 并部署：systemd 接管监督（死了 5 秒内拉起），写保护与消息段隔离已上；死因本身仍未定，部署后观察中。
+4. **serve 频繁死亡**（死因未定）：2026-12-02 之前 17 次；部署新版后仍约每 2 小时死一次（`bridge.log` 里 53 次 `serve starting`，12-05 全天约每 2 小时一次）。死前最后一条常是 `getUpdates error: Remote end closed connection`（该错误本身会被捕获重试），随后无任何退出记录：新版运行以来 FATAL 0 条，信号日志仅 1 条（12-03 09:43 收到 SIGTERM 干净退出）；单次运行内 RSS 稳定（约 17–25 MB），OOM 计数读不到（`n/a`）。2026-12-06 查明一部分“死亡”是机器换机（约每 2 小时一次，收 SIGTERM，`/etc` 被清）；监督已于 2026-12-06 下午改成直接后台进程加 1 分钟守望 cron，不再依赖 `/etc`。写保护与消息段隔离已上；死因本身仍未定，部署后观察中。
 5. **Hook 抑唤矛盾**：**已修复**。过期任务立即救援；新鲜窗口与防抖都读 `bridge_config.json` 的 `stale_secs`（默认 240，需配 worker 心跳）。但有缺口：worker 被单次长调用阻塞超过 240 秒、刷不了心跳时仍会被判死——12-04 下午同一条消息在约 97 分钟里被反复救援唤醒。
 
 另外一个已证伪的方向：**inotify 帮不上唤醒**。`wake()` 只是 hook 脚本打印的一行结果，只有轮询 tick 能触发，常驻监听进程自己唤不醒 worker。
@@ -92,7 +92,7 @@ python3 bridge.py serve        # 长轮询收消息
 - [x] **Linger 漏接（08:56）**：`linger_watch.py` 不再把启动时已在 inbox 的未处理消息当成已知。
 - [x] **Worker 启动打点**：hook 写 `wake`，worker 首动作写 `started`。
 - [ ] **Linger 延长验证**：数字已改为闲 1800 秒 / 总 60 分钟（2026-12-02 上线测试）。但实测 worker 有时回完直接结束、不 linger；一次长任务还触发了每 240 秒的救援唤醒。延长是否真省了冷启动，需看真实使用。
-- [ ] **serve 死因定性**：仪表已跑 4 天：仍约每 2 小时死一次，死前常是 getUpdates error、无 FATAL、无信号记录（仅 12-03 一次 SIGTERM），RSS 稳定、OOM 计数读不到。仍未定性；systemd 已接管（死了 5 秒内拉起），部署后观察重启间隔。
+- [ ] **serve 死因定性**：仪表已跑 4 天：仍约每 2 小时死一次，死前常是 getUpdates error、无 FATAL、无信号记录（仅 12-03 一次 SIGTERM），RSS 稳定、OOM 计数读不到。2026-12-06 查明一部分是机器换机（约每 2 小时一次，收 SIGTERM）；监督已改成直接后台进程加 1 分钟守望 cron。仍未定性，部署后观察重启间隔。
 - [ ] **Worker 冷启动本身**：打点已有（wake→started 中位数 16 秒，约三分之一超过 40 秒，最长 914 秒）；极简上下文对照和常驻寿命必须在真实运行时测。桥代码降不了 19–108s。
 - [ ] **隔夜第一条**：只有常驻 worker 能覆盖隔夜 8 小时，linger 60 分钟不够。但常驻已决定不做（2026-12-06 用户定：容易出岔子），隔夜第一条只能接受冷启动，即时确认是唯一的缓解。
 
