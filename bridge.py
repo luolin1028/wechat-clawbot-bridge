@@ -30,7 +30,6 @@ import hashlib
 import json
 import os
 import random
-import shutil
 import signal
 import socket
 import subprocess
@@ -213,6 +212,16 @@ def append_inbox_entry(entry):
 def save_cursor(state):
     """Persist the getUpdates cursor without letting a bad disk kill serve."""
     return _with_retry("cursor save", lambda: save_json(CURSOR_FILE, state))
+def commit_batch(cursor, new_cursor, seen):
+    """Advance the cursor and persist state after a fully written batch.
+    Returns the cursor to use for the next poll. Keeping this small is the
+    point: the earlier version persisted the startup cursor forever,
+    because new_cursor was read but never assigned back.
+    """
+    advanced = new_cursor or cursor
+    save_cursor({"get_updates_buf": advanced,
+                 "seen_ids": sorted(seen)[-1000:]})
+    return advanced
 def _sd_notify(message):
     """Send a systemd notification datagram; no-op when not under systemd.
     Type=notify needs READY=1 once and WATCHDOG=1 every WatchdogSec,
@@ -253,15 +262,18 @@ def _append_locked(path, line):
         finally:
             os.close(fd)
 _last_ack_spawn = 0.0
-def enqueue_ack(mid):
-    """Queue the "received" ack the moment the message lands in inbox.
+def enqueue_ack(mid, count=1):
+    """Queue one "received" ack for a whole batch.
     The ack used to be written by the inbox hook, whose floor is one 5 s
     poll tick (measured ~8 s end to end on the live box); doing it here
-    removes that wait. acked.json in send_replies.py keeps this from ever
-    duplicating an ack.
+    removes that wait. A batch gets a single ack carrying the count, the
+    way the hook said "已收到 N 条指令" — sending three texts used to
+    produce three identical confirmations. acked.json in send_replies.py
+    keeps this from ever duplicating an ack.
     """
+    text = ACK_TEXT if count <= 1 else "已收到 %d 条指令，正在唤醒 Muse。" % count
     line = json.dumps({"message_id": str(mid), "kind": "ack",
-                       "text": ACK_TEXT}, ensure_ascii=False)
+                       "text": text}, ensure_ascii=False)
     return _with_retry("ack enqueue", lambda: _append_locked(REPLIES_FILE, line),
                        attempts=2)
 def trigger_sender():
@@ -295,6 +307,11 @@ def save_json(path, data, mode=0o600):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
+        # fsync before replace: without it a power cut can leave the new
+        # name pointing at a zero-length file, and the cursor/claim state
+        # would then be replayed from scratch.
+        f.flush()
+        os.fsync(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, path)
 
@@ -520,6 +537,8 @@ def cmd_serve(args):
         # Only advance the server cursor once the batch is safely on disk.
         advance_cursor = True
         fresh = 0
+        ack_mid = None
+        ack_count = 0
         for msg in resp.get("msgs") or []:
             try:
                 mid = str(msg.get("message_id", "")) or msg.get("client_id", "")
@@ -563,8 +582,10 @@ def cmd_serve(args):
                     entry["image_paths"] = image_paths
                 if append_inbox_entry(entry):
                     fresh += 1
-                    if ack_immediate and enqueue_ack(mid):
-                        trigger_sender()
+                    # One ack per batch, not per message.
+                    if ack_mid is None:
+                        ack_mid = mid
+                    ack_count += 1
                 else:
                     # Keep the server cursor where it is and forget the id, so
                     # the next poll re-delivers this message instead of losing
@@ -586,8 +607,10 @@ def cmd_serve(args):
         if not advance_cursor:
             log("not advancing cursor: batch is not fully in inbox.jsonl")
             continue
-        save_cursor({"get_updates_buf": cursor,
-                     "seen_ids": sorted(seen)[-1000:]})
+        cursor = commit_batch(cursor, new_cursor, seen)
+        if ack_immediate and ack_count:
+            if enqueue_ack(ack_mid, ack_count):
+                trigger_sender()
     try:
         post(base, "/ilink/bot/msg/notifystop", {"base_info": base_info()}, token=token, timeout=15)
     except Exception:

@@ -7,30 +7,32 @@
 # signal record, so the restart loop matters more than the root cause:
 # systemd brings it back in 5 s instead of waiting for the next tick.
 Description=WeChat ClawBot bridge (ilink long-poll serve for Muse)
-Documentation=file://%h/workspace/wechat-clawbot-bridge/README.md
+Documentation=file:///home/hatch/workspace/wechat-clawbot-bridge/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=notify
-# %h is the service user's home; User= must be changed to the account that
-# owns the bridge directory (the same account the hook runtime runs as).
-User=muse
-WorkingDirectory=%h/workspace/wechat-clawbot-bridge
-ExecStart=/usr/bin/python3 %h/workspace/wechat-clawbot-bridge/bridge.py serve
+# Same account the hook runtime runs as (checked on the live box: root).
+# All paths are absolute for that account.
+User=root
+WorkingDirectory=/home/hatch/workspace/wechat-clawbot-bridge
+ExecStart=/usr/bin/python3 /home/hatch/workspace/wechat-clawbot-bridge/bridge.py serve
 # bridge.py calls sd_notify("READY=1") when the poll loop is entered and
-# sd_notify("WATCHDOG=1") on every serve_heartbeat_secs beat (60 s). Two
-# missed beats = dead or hung process, and systemd restarts it itself
-# instead of waking a worker to do it.
-WatchdogSec=120
+# sd_notify("WATCHDOG=1") on every serve_heartbeat_secs beat (60 s).
+# 300 s = five beats, not two: one poll can hold for 70 s and an inbound
+# batch with two images adds two 30 s CDN downloads, so a healthy serve can
+# legitimately go ~130 s between beats inside the message loop. At 120 s
+# that gap would restart a perfectly healthy process.
+WatchdogSec=300
 Restart=always
 RestartSec=5
-TimeoutStopSec=30
+TimeoutStopSec=90
 # Never key restarts off `pgrep -f bridge.py serve` (the hook watchdog did
 # that): PID reuse can match an unrelated process and kill it.
 KillMode=mixed
-StandardOutput=append:%h/workspace/wechat-clawbot-bridge/serve.log
-StandardError=append:%h/workspace/wechat-clawbot-bridge/serve.log
+StandardOutput=append:/home/hatch/workspace/wechat-clawbot-bridge/serve.log
+StandardError=append:/home/hatch/workspace/wechat-clawbot-bridge/serve.log
 Environment=PYTHONUNBUFFERED=1
 
 # Hardening: serve reads auth.json/.env and only writes inside the bridge dir.
@@ -38,7 +40,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/workspace/wechat-clawbot-bridge
+ReadWritePaths=/home/hatch/workspace/wechat-clawbot-bridge
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

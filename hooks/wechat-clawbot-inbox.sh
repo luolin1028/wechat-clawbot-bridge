@@ -20,10 +20,11 @@ fi
 
 # Messages a worker is already composing a reply for. Fresh entries
 # count as handled so the hook does not wake a second worker for the
-# same message; stale entries mean the worker died. Stale is 120 s,
-# not 300: a live worker answers a text message within ~60 s (slowest
-# legit round seen was 95 s, a media round), so a task untouched for
-# 2 minutes means the worker is dead or cut off. A second worker
+# same message; stale entries mean the worker died. Stale is 240 s
+# (bridge_config.json stale_secs, the same number prepare_reply.py
+# reads): a live worker answers a text message within ~60 s and the
+# slowest legitimate round seen was 95 s, so 4 minutes untouched means
+# the worker is dead or cut off. A second worker
 # composing the same message costs only tokens — send_replies.py
 # dedupes by message id, so it can never double-send. (2026-12-01
 # 14:47: a linger worker marked a message in-progress at 14:47:52
@@ -80,19 +81,11 @@ fi
 
 # Prepare the reply task with a script (mechanical: set-difference +
 # in-progress marks) so the worker only reads to_reply.json and composes.
-# Capture its "added" list so genuinely new messages get an immediate ack.
-prep_out=""
-if ! prep_out="$(python3 "$BRIDGE_DIR/prepare_reply.py" 2>/dev/null)"; then
+# Only the exit code matters: the ack now comes from bridge.py serve
+# (enqueue_ack), so the script's "added" list is not consumed here.
+if ! python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
   log "prepare_reply failed" '{}'
-  prep_out=""
 fi
-# The "已收到指令" ack used to be written here, which made it wait for the
-# next 5 s hook tick (measured ~8 s end to end on the live box). It is now
-# enqueued by bridge.py serve the moment the message is appended to
-# inbox.jsonl (see enqueue_ack / trigger_sender), so prepare_reply.py's
-# "added" list is no longer needed for the ack. The hook only wakes the
-# worker; send_replies.py still owns every actual send, and acked.json
-# still dedupes acks across runs and restarts.
 
 # Typing indicator DISABLED 2026-12-01 14:54 per user request: the user
 # never saw it on their side, and the 14:39 foreground call coincided
