@@ -86,57 +86,13 @@ if ! prep_out="$(python3 "$BRIDGE_DIR/prepare_reply.py" 2>/dev/null)"; then
   log "prepare_reply failed" '{}'
   prep_out=""
 fi
-added='[]'
-if [[ -n "$prep_out" ]]; then
-  added="$(printf '%s' "$prep_out" | jq -c '.added // []' 2>/dev/null || echo '[]')"
-fi
-if ! printf '%s' "$added" | jq -e 'type == "array"' >/dev/null 2>&1; then
-  added='[]'
-fi
-added_count="$(printf '%s' "$added" | jq -r 'length' 2>/dev/null || echo 0)"
-if (( added_count > 0 )); then
-  first_id="$(printf '%s' "$added" | jq -r '.[0]')"
-  if (( added_count == 1 )); then
-    ack_text="已收到指令，正在唤醒 Muse。"
-  else
-    ack_text="已收到 ${added_count} 条指令，正在唤醒 Muse。"
-  fi
-  ack_line="$(jq -cn --arg mid "$first_id" --arg text "$ack_text" \
-    '{message_id:$mid, kind:"ack", text:$text}')"
-  ack_ok=0
-  if command -v flock >/dev/null 2>&1; then
-    # Append under the same .state.lock that send_replies.py truncates
-    # replies.jsonl with. An unlocked append can land between its read and
-    # its truncate and be silently swallowed: the ack would never go out and
-    # nothing would retry it.
-    if exec 9>>"$BRIDGE_DIR/.state.lock"; then
-      if flock -x 9; then
-        if printf '%s\n' "$ack_line" >> "$BRIDGE_DIR/replies.jsonl"; then
-          ack_ok=1
-        fi
-        flock -u 9 || true
-      fi
-      exec 9>&-
-    fi
-  else
-    if printf '%s\n' "$ack_line" >> "$BRIDGE_DIR/replies.jsonl"; then
-      ack_ok=1
-    fi
-  fi
-  if (( ack_ok == 1 )); then
-    # Fire-and-forget: the ack must not delay the wake. setsid detaches the
-    # sender so the hook runtime cannot kill it when the hook exits.
-    if command -v setsid >/dev/null 2>&1; then
-      ( cd "$BRIDGE_DIR" && setsid nohup python3 "$BRIDGE_DIR/send_replies.py" \
-          >> "$BRIDGE_DIR/send.log" 2>&1 < /dev/null & ) || log "ack sender launch failed" '{}'
-    else
-      ( cd "$BRIDGE_DIR" && nohup python3 "$BRIDGE_DIR/send_replies.py" \
-          >> "$BRIDGE_DIR/send.log" 2>&1 < /dev/null & ) || log "ack sender launch failed" '{}'
-    fi
-  else
-    log "ack write failed" '{}'
-  fi
-fi
+# The "已收到指令" ack used to be written here, which made it wait for the
+# next 5 s hook tick (measured ~8 s end to end on the live box). It is now
+# enqueued by bridge.py serve the moment the message is appended to
+# inbox.jsonl (see enqueue_ack / trigger_sender), so prepare_reply.py's
+# "added" list is no longer needed for the ack. The hook only wakes the
+# worker; send_replies.py still owns every actual send, and acked.json
+# still dedupes acks across runs and restarts.
 
 # Typing indicator DISABLED 2026-12-01 14:54 per user request: the user
 # never saw it on their side, and the 14:39 foreground call coincided

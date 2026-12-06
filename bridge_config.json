@@ -2,5 +2,7 @@
   "_comment": "Single source of truth for the timing constants shared by prepare_reply.py, the inbox hook, touch_processing.py and bridge.py serve. They used to be hardcoded in three places (hook 600 s throttle vs prepare STALE_SECS 120 s), which is how a stranded message could wait 10 minutes. Change it here only.",
   "stale_secs": 240,
   "worker_touch_secs": 60,
-  "serve_heartbeat_secs": 60
+  "serve_heartbeat_secs": 60,
+  "ack_immediate": true,
+  "_comment_ack": "ack_immediate=true 时 bridge.py serve 在消息落 inbox 的瞬间把 kind=ack 写进 replies.jsonl 并拉起 send_replies.py（省掉 hook 5 秒 tick）；设 false 可回退为只在 hook 里确认的旧行为。"
 }
