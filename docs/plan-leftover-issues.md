@@ -1,6 +1,6 @@
 ---
 title: wechat-clawbot-bridge 遗留问题解决方案（fix/leftover-issues）
-summary: 以真实 clone 的 main（077347e）为基线重做 fix/leftover-issues：serve 的 inbox 追加与游标落盘加 OSError 退避重试并在失败时回退游标、启动探测磁盘余量、systemd Type=notify + WatchdogSec=120 接管监督、消息处理段逐条 try/except、ack 从 hook 5 秒 tick 前移到落 inbox 即时触发；重读后修正三点结论——serve 死亡不是未捕获异常（FATAL 0、无信号记录、RSS 稳定），图片入站已在 main 实现（voice/file/video 仍未做），常驻 worker 已由用户决定放弃，因此隔夜第一条暂无桥侧解法。
+summary: 以真实 clone 的 main（077347e）为基线重做 fix/leftover-issues：serve 的 inbox 追加与游标落盘加 OSError 退避重试并在失败时回退游标、启动探测磁盘余量、systemd Type=notify + WatchdogSec=300 接管监督、消息处理段逐条 try/except、ack 从 hook 5 秒 tick 前移到落 inbox 即时触发；重读后修正三点结论——serve 死亡不是未捕获异常（FATAL 0、无信号记录、RSS 稳定），图片入站已在 main 实现（voice/file/video 仍未做），常驻 worker 已由用户决定放弃，因此隔夜第一条暂无桥侧解法。
 ---
 
 # 遗留问题解决方案
@@ -30,7 +30,7 @@ summary: 以真实 clone 的 main（077347e）为基线重做 fix/leftover-issue
 
 ### ② 看门狗轮询停滞（15–36 分钟才检查一次）——systemd 接管
 
-唯一调度来源是 hook 运行时，仓库里没有 systemd unit。新增 `systemd/wechat-clawbot-serve.service`：`Type=notify` + `WatchdogSec=300`（心跳 60 秒一次，`log_heartbeat()` 同时发 `WATCHDOG=1`；300 秒 = 五个节拍，漏一个节拍不会误杀）、`Restart=always` / `RestartSec=5`、进程退出立刻回来。看门狗取 300 而不是 120 秒的原因：一次 `getUpdates` 长轮询可占 70 秒，加上两条图片各 30 秒 CDN 下载，消息循环里健康进程也可能 130 秒没有心跳，120 秒会重启一个没病的 serve。不再用 `pgrep -f "bridge.py serve$"` 认领进程（PID 复用会认错、可能误杀），systemd 直接跟踪 child。加固：`User=muse`、`NoNewPrivileges`、`ProtectSystem=strict`、`ReadWritePaths` 限定桥目录、`CapabilityBoundingSet=` 清空。
+唯一调度来源是 hook 运行时，仓库里没有 systemd unit。新增 `systemd/wechat-clawbot-serve.service`：`Type=notify` + `WatchdogSec=300`（心跳 60 秒一次，`log_heartbeat()` 同时发 `WATCHDOG=1`；300 秒 = 五个节拍，漏一个节拍不会误杀）、`Restart=always` / `RestartSec=5`、进程退出立刻回来。看门狗取 300 而不是 120 秒的原因：一次 `getUpdates` 长轮询可占 70 秒，加上两条图片各 30 秒 CDN 下载，消息循环里健康进程也可能 130 秒没有心跳，120 秒会重启一个没病的 serve。不再用 `pgrep -f "bridge.py serve$"` 认领进程（PID 复用会认错、可能误杀），systemd 直接跟踪 child。加固：`User=root`、`NoNewPrivileges`、`ProtectSystem=strict`、`ReadWritePaths` 限定桥目录、`CapabilityBoundingSet=` 清空。
 
 ### ③ 消息处理段逐条 try/except（SOLUTION.md 写「故意未做」）——改，但不再声称治死因
 
@@ -38,7 +38,7 @@ summary: 以真实 clone 的 main（077347e）为基线重做 fix/leftover-issue
 
 ### ④ 「已收到指令」ack 前移——真机 8 秒里能省的 0–5 秒
 
-真机实测 ack 约 8 秒发出，其中包含等 hook 5 秒 tick。改为：`append_inbox_entry()` 成功 → `enqueue_ack(mid)` 在 `.state.lock` 下追加进 `replies.jsonl`（fsync）→ `trigger_sender()` 1 秒节流拉起 `send_replies.py`。hook 里整段 ack 删除，只做 prepare 与 wake。仍走单一发送出口，`acked.json` 跨进程去重。`bridge_config.json` 新增 `ack_immediate`（默认 true）。
+真机实测 ack 约 8 秒发出，其中包含等 hook 5 秒 tick。改为：本批消息全部落盘后，`enqueue_ack(ack_mid, ack_count)` 只写一条确认（首条 message_id，文案带数量，多条时为「已收到 N 条指令，正在唤醒 Muse。」），在 `.state.lock` 下追加进 `replies.jsonl`（fsync）→ `trigger_sender()` 1 秒节流拉起 `send_replies.py`。hook 里整段 ack 删除，只做 prepare 与 wake。仍走单一发送出口，`acked.json` 跨进程去重。`bridge_config.json` 新增 `ack_immediate`（默认 true）。
 
 ### ⑤ Linger 延长（闲 30 分钟 / 总 60 分钟）——已在 main 上线，仍待真机验证
 
@@ -68,14 +68,15 @@ README 记录：12-04 下午同一条消息在约 97 分钟里被反复救援唤
 ## 四、部署顺序（单元落地当天必须做完）
 
 1. 停掉旧的 `wechat-clawbot-serve` hook 看门狗（hook 里的 serve 检查/重启分支），否则 systemd 与 hook 会双监督、可能双拉 serve，`auth.json` 被两个进程同时长轮询。
-2. `systemctl daemon-reload && systemctl enable --now wechat-clawbot-serve`，用 `systemctl status` 确认 `active (running)`、`WatchdogSec=5min`。
-3. 在运行机上执行 `systemd-analyze verify /etc/systemd/system/wechat-clawbot-serve.service`（本轮只在沙箱里做语法与字段核对，`systemd-analyze` 需要在运行机跑；沙箱若装了 systemd 也应先跑一遍）。
-4. `bridge_config.json` 的 `ack_immediate` 保持默认 true；回退旧 ack 路径才置 false。
-5. 观察 24 小时：`serve starting` 间隔、`watchdog` 重启次数、ack 入队时间。
+2. 先把 `bridge.py` 拷到运行机，**再**拷 hook 脚本——顺序不能反：先拷 hook 的话，旧 serve 不写 ack、新 hook 也不写，确认会停摆直到 `bridge.py` 落地；反过来安全（`acked.json` 会挡掉旧 hook 的重复确认）。
+3. `systemctl daemon-reload && systemctl enable --now wechat-clawbot-serve`，用 `systemctl status` 确认 `active (running)`、`WatchdogSec=5min`。
+4. 在运行机上执行 `systemd-analyze verify /etc/systemd/system/wechat-clawbot-serve.service`（审查时已在运行机上对分支单元文件跑过，exit 0，仅有无关系统 timer 警告；落地时对正式路径再跑一次）。
+5. `bridge_config.json` 的 `ack_immediate` 保持默认 true，不要置 false——置 false 会直接关掉确认，本分支的 hook 已删 ack 段，没有可回退的旧 ack 路径。
+6. 观察 24 小时：`serve starting` 间隔、`watchdog` 重启次数、ack 入队时间。
 
 ## 五、验证
 
-    python3 tests/test_contract.py     # 22 项离线契约测试，必须全绿
+    python3 tests/test_contract.py     # 28 项离线契约测试，必须全绿
     python3 -m py_compile bridge.py
 
 部署后确认：`bridge.log` 出现 `disk free N MiB`；`systemctl status wechat-clawbot-serve` 为 `active (running)` 且 watchdog 正常；发一条消息，ack 在 `inbox.jsonl` 落盘后约 1 秒内**入队**（真正发出还受 `send_replies.py` 与微信上行影响，不能按 1 秒承诺）；`journalctl -u wechat-clawbot-serve` 无 `sd_notify failed`。
@@ -90,6 +91,6 @@ README 记录：12-04 下午同一条消息在约 97 分钟里被反复救援唤
 
 ## 七、未纳入本分支
 
-- `send_replies.py` 认领后 `open(REPLIES, "w").close()` 直接截断，认领只在内存里：截断后、发送前崩溃，这批回复只能靠 `to_reply.json` 重新唤醒补回，`ack` 永久丢失。
+- `send_replies.py` 认领后 `open(REPLIES, "w").close()` 直接截断，认领落盘到 `sending.json`（`atomic_write`）：截断后、发送前崩溃，这批回复只能靠 `to_reply.json` 重新唤醒补回，`ack` 永久丢失。
 - `prepare_reply.py` / `touch_processing.py` / `send_replies.py` 三处 `atomic_write` 没有 `fsync`，断电可能读到空文件并重放历史。本分支只在 serve 侧补了 fsync。
-- `systemd` 单元只做了语法与字段核对，`systemd-analyze verify` 需要在运行机执行；`User=muse` 与 `%h` 必须按实际账号调整。
+- `systemd` 单元已按运行机改完（`User=root`、`/home/hatch`、`WatchdogSec=300`、`TimeoutStopSec=90`，无 `%h`），`systemd-analyze verify` 已在运行机上对分支单元跑过（exit 0），落地时对正式路径再跑一次。
