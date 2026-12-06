@@ -21,6 +21,7 @@ SCRIPTS = [
     "linger_watch.py",
     "touch_processing.py",
     "mark_worker_started.py",
+    "reply_and_linger.py",
     "bridge_config.json",
 ]
 
@@ -475,6 +476,131 @@ class ServeWritePathTests(unittest.TestCase):
         self.bridge._last_ack_spawn = 0.0
         self.assertTrue(self.bridge.trigger_sender())
         self.assertFalse(self.bridge.trigger_sender())
+
+
+SLOW_STUB = r'''#!/usr/bin/env python3
+import sys, time
+# Slow send: lets the heartbeat thread prove it keeps linger_alive.json
+# fresh while send_replies.py is still inside a bridge.py call.
+time.sleep(3)
+sys.exit(0)
+'''
+
+
+class RescueLeaseTests(unittest.TestCase):
+    """2026-12-06 fixes: rescue lease, send timeout, durability."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bridge-fix-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name in SCRIPTS:
+            shutil.copy(REPO / name, self.tmp / name)
+        (self.tmp / "bridge.py").write_text(STUB_BRIDGE, encoding="utf-8")
+        os.chmod(self.tmp / "bridge.py", 0o755)
+
+    def run_py(self, script, *args, timeout=15):
+        return subprocess.run(
+            [sys.executable, str(self.tmp / script), *args],
+            cwd=self.tmp, capture_output=True, text=True, timeout=timeout)
+
+    def out_json(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def seed_message(self, mid="m1"):
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": mid, "from_user_id": "u1",
+            "context_token": "t" + mid, "text": "hi", "ts": int(time.time())})
+
+    # ----- touch_processing --for lease --------------------------------
+    def test_touch_lease_writes_future_mark(self):
+        """A worker blocked in a 5-minute build must look alive for 5 min."""
+        now = int(time.time())
+        write(self.tmp / "processing.json", {"m1": now})
+        out = self.out_json(self.run_py("touch_processing.py", "--for", "600", "m1"))
+        self.assertEqual(out["touched"], ["m1"])
+        mark = load(self.tmp / "processing.json")["m1"]
+        self.assertGreaterEqual(mark, now + 590)
+        self.assertLessEqual(mark, now + 660)
+        self.assertEqual(out["lease_until"], mark)
+
+    def test_touch_lease_equals_form_and_cap(self):
+        write(self.tmp / "processing.json", {"m1": int(time.time())})
+        self.out_json(self.run_py("touch_processing.py", "--for=999999", "m1"))
+        mark = load(self.tmp / "processing.json")["m1"]
+        self.assertLessEqual(mark, int(time.time()) + 1801)
+
+    def test_touch_plain_still_means_now(self):
+        write(self.tmp / "processing.json", {"m1": int(time.time()) - 900})
+        self.out_json(self.run_py("touch_processing.py", "m1"))
+        mark = load(self.tmp / "processing.json")["m1"]
+        self.assertLessEqual(mark, int(time.time()) + 1)
+
+    def test_touch_lease_never_creates_unknown_id(self):
+        write(self.tmp / "processing.json", {"m1": int(time.time())})
+        out = self.out_json(self.run_py("touch_processing.py", "--for", "60", "ghost"))
+        self.assertEqual(out["unknown"], ["ghost"])
+        self.assertNotIn("ghost", load(self.tmp / "processing.json"))
+
+    def test_lease_is_visible_to_the_hook_window(self):
+        """The hook's jq test is value > now - stale; a leased mark passes it."""
+        stale = json.loads((REPO / "bridge_config.json").read_text())["stale_secs"]
+        now = int(time.time())
+        write(self.tmp / "processing.json", {"m1": now})
+        self.out_json(self.run_py("touch_processing.py", "--for", str(stale * 4), "m1"))
+        mark = load(self.tmp / "processing.json")["m1"]
+        self.assertGreater(mark, now + stale)  # still "fresh" well past the window
+
+    # ----- reply_and_linger -------------------------------------------
+    def test_send_timeout_scales_with_batch(self):
+        code = ("import reply_and_linger as r;"
+                "print(r.send_timeout_secs(1), r.send_timeout_secs(5),"
+                " r.send_timeout_secs(50))")
+        proc = subprocess.run([sys.executable, "-c", code], cwd=self.tmp,
+                              capture_output=True, text=True, timeout=20)
+        one, five, fifty = (int(x) for x in proc.stdout.split())
+        self.assertGreaterEqual(one, 300)      # one media send still fits
+        self.assertGreater(five, one)          # batches get more room
+        self.assertEqual(fifty, 1800)          # capped
+
+    def test_alive_stays_fresh_while_send_blocks(self):
+        """Slow send must not look like a dead lingerer to the hook."""
+        self.seed_message("m1")
+        write(self.tmp / "bridge_config.json", {
+            "stale_secs": 120, "worker_touch_secs": 60,
+            "serve_heartbeat_secs": 60, "linger_heartbeat_secs": 1,
+            "ack_immediate": False})
+        append_jsonl(self.tmp / "replies.jsonl", {"message_id": "m1", "text": "hi"})
+        (self.tmp / "bridge.py").write_text(SLOW_STUB, encoding="utf-8")
+        start = int(time.time())
+        proc = subprocess.Popen([sys.executable, str(self.tmp / "reply_and_linger.py"), "5"],
+                                cwd=self.tmp, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(3.0)
+            alive = load(self.tmp / "linger_alive.json", {})
+            self.assertGreaterEqual(alive.get("last_touch_ts", 0), start + 1,
+                                    "heartbeat thread did not refresh during send")
+        finally:
+            proc.communicate(timeout=40)
+
+    def test_done_removes_alive_file(self):
+        write(self.tmp / "linger_alive.json", {"last_touch_ts": int(time.time())})
+        out = self.out_json(self.run_py("reply_and_linger.py", "--done"))
+        self.assertTrue(out["done"])
+        self.assertFalse((self.tmp / "linger_alive.json").exists())
+
+    # ----- durability / serve loop ------------------------------------
+    def test_atomic_writes_are_fsynced(self):
+        for name in ("send_replies.py", "prepare_reply.py", "touch_processing.py"):
+            src = (REPO / name).read_text()
+            self.assertIn("os.fsync", src, name)
+
+    def test_serve_backs_off_when_inbox_write_fails(self):
+        src = (REPO / "bridge.py").read_text()
+        self.assertIn("write_retry_delay", src)
+        block = src.split("if not advance_cursor:", 1)[1][:400]
+        self.assertIn("time.sleep(write_retry_delay)", block)
 
 
 if __name__ == "__main__":

@@ -19,11 +19,18 @@ wake+started pairs and zero no-wake started events.)
    {"sent": [...], "unknown": [...], "failed": [...],
     "new_message_ids": [...], "waited_s": ...}
 
-The linger heartbeat (linger_alive.json) is written fresh at the start
-of every call and again after the wait, so the inbox hook sees the
-worker as lingering across the whole send+wait cycle and across the
-brief gap while the worker decides to call again. linger_watch.py
-refreshes it during the wait.
+The linger heartbeat (linger_alive.json) is kept fresh for the WHOLE
+call by a background thread, not just at the three step boundaries.
+Before this, a slow send left linger_alive.json untouched past the 30 s
+freshness window (a media round was measured at 95 s on 2026-12-01,
+STATE.md), so the inbox hook concluded the live worker had died and
+woke a rescue worker for a message this worker was already handling.
+
+The send timeout scales with the batch: send_replies.py is allowed up
+to 180 s per reply, so a fixed 300 s parent timeout could kill a
+two-message or media batch in flight. A killed send is the worst case
+in this file: the replies were already claimed and truncated out of
+replies.jsonl, so they are gone.
 
 Usage:
   python3 reply_and_linger.py [seconds]   send, then wait up to
@@ -36,14 +43,33 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 SEND_REPLIES = os.path.join(BRIDGE_DIR, "send_replies.py")
 LINGER_WATCH = os.path.join(BRIDGE_DIR, "linger_watch.py")
+CONFIG = os.path.join(BRIDGE_DIR, "bridge_config.json")
+REPLIES = os.path.join(BRIDGE_DIR, "replies.jsonl")
 ALIVE = os.path.join(BRIDGE_DIR, "linger_alive.json")
 DEFAULT_BUDGET = 240
 MAX_BUDGET = 300
+DEFAULT_HEARTBEAT_SECS = 30
+
+# bridge.py send / send-image / send-file / send-video each allow 180 s.
+SEND_TIMEOUT_BASE = 120
+SEND_TIMEOUT_PER_REPLY = 180
+SEND_TIMEOUT_CAP = 1800
+
+
+def load_heartbeat_secs():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            val = int(json.load(f).get("linger_heartbeat_secs",
+                                       DEFAULT_HEARTBEAT_SECS))
+        return val if val > 0 else DEFAULT_HEARTBEAT_SECS
+    except (OSError, ValueError, TypeError):
+        return DEFAULT_HEARTBEAT_SECS
 
 
 def write_alive(started_ts):
@@ -57,6 +83,56 @@ def write_alive(started_ts):
         os.replace(tmp, ALIVE)
     except OSError:
         pass
+
+
+class Heartbeat:
+    """Keep linger_alive.json fresh while this process is running.
+
+    The hook hands new messages to a "live" lingerer instead of waking a
+    second worker, and it judges liveness only by last_touch_ts. Doing
+    that from a thread removes the dependency on where the worker's next
+    exec call happens to land.
+    """
+
+    def __init__(self, started_ts):
+        self.started_ts = started_ts
+        self.interval = max(2.0, load_heartbeat_secs() / 2.0)
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            write_alive(self.started_ts)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        write_alive(self.started_ts)
+
+
+def count_reply_lines():
+    try:
+        with open(REPLIES, encoding="utf-8") as f:
+            return sum(1 for line in f if line.strip())
+    except OSError:
+        return 0
+
+
+def send_timeout_secs(lines):
+    """Parent timeout for one send_replies.py run.
+
+    send_replies.py sends sequentially, 180 s per reply at worst, so the
+    parent must not be tighter than that; a killed sender loses the
+    replies it already claimed.
+    """
+    n = max(1, int(lines))
+    return min(SEND_TIMEOUT_CAP, SEND_TIMEOUT_BASE + SEND_TIMEOUT_PER_REPLY * n)
 
 
 def run_script(path, args, timeout):
@@ -99,12 +175,13 @@ def main(argv):
 
     started_ts = int(time.time())
     write_alive(started_ts)
-
-    send = run_script(SEND_REPLIES, [], timeout=300)
-    write_alive(started_ts)
-
-    wait = run_script(LINGER_WATCH, [budget], timeout=budget + 120)
-    write_alive(started_ts)
+    beat = Heartbeat(started_ts).start()
+    try:
+        send = run_script(SEND_REPLIES, [],
+                          timeout=send_timeout_secs(count_reply_lines()))
+        wait = run_script(LINGER_WATCH, [budget], timeout=budget + 120)
+    finally:
+        beat.stop()
 
     result = {
         "sent": send.get("sent", []),

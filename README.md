@@ -14,7 +14,8 @@
 
 - `bridge.py serve` 长轮询收微信消息，写入 `inbox.jsonl`
 - Hook 每 5 秒检查未回消息，再唤醒 Muse worker。即时确认（`kind=ack`，不标已处理）已移到 serve：消息落 inbox 后按批只发一条。运行机默认关闭（`ack_immediate=false`，2026-12-02 用户定），改 true 重启 serve 即开
-- 长任务用 `kind=status` 报真实进度；worker 每约 60 秒刷新 `processing` 心跳，避免被当成死掉而救援抢占
+- 长任务不打印状态（用户 2026-12-06 决定）；worker 每约 60 秒刷新 `processing` 心跳，长命令前用
+  `touch_processing.py --for <秒>` 写租约，避免被当成死掉而救援抢占
 - worker 回完 linger（闲 1800 秒 / 总共 60 分钟，2026-12-02 起上线测试），跟进消息走热路径；2026-12-06 速度改造：`linger_watch.py` 写 `linger_alive.json` 心跳、hook 有存活 linger 时只做 `prepare_reply.py` 交给它、不再唤醒新 worker、发送与等待合进 `reply_and_linger.py`（单次等 240 秒、循环续跑）。实测有效窗口只有几分钟（worker 执行提前结束、连带杀掉等待子进程），不是 30 分钟；跟进消息热路径实测 17–22 秒
 - 分级上下文（2026-12-06）：`prepare_reply.py` 按硬规则给每条任务标 `tier`：纯打招呼/应答/表情/哈哈、无图片、无任务动词、无指代词才走 `light`，其余一律 `full`。`light` 任务 worker 不读 MEMORY.md 与目标文件、简短回；信息不够时先读需要的再回。注意：运行机启动 worker 时会自动注入站内上下文（MEMORY.md 等），轻量省的是 worker 额外读文件和长推理，不是启动注入本身，别夸大提速效果
 - 发文字、发图/文件/视频（getuploadurl + AES-128-ECB + CDN 上传）
@@ -43,7 +44,12 @@
 - `fix/documented-problems-solution`（基于上一支）：修好 linger 漏接、
   看门狗抑唤 600→180、worker 启动打点、serve 暂停期间心跳，并附离线测试与书面结论。
   见 [docs/SOLUTION.md](docs/SOLUTION.md)。以上三支已于 2026-12-02 合进 `main` 并部署到运行机。
-- `fix/leftover-issues`（已于 2026-12-06 合进 `main` 并部署到运行机）：serve 写保护、systemd 监督、消息段异常隔离、ack 前移到落 inbox 即时。方案见 [docs/plan-leftover-issues.md](docs/plan-leftover-issues.md)。
+- `fix/leftover-issues`：serve 写保护、systemd 监督、消息段异常隔离、ack 前移到落 inbox 即时。
+  方案见 [docs/plan-leftover-issues.md](docs/plan-leftover-issues.md)。**2026-12-06 已部署到运行机，但尚未合入
+  `main`**（领先 4 个提交：单实例锁、消息循环内心跳、stale 回退值统一）。在合入前，`main` 上没有单实例锁。
+- `fix/rescue-lease-and-send-durability`（基于 `fix/leftover-issues`）：心跳租约（`--for`）修长调用被
+  误判、`reply_and_linger.py` 后台心跳与按批次发送超时、三处原子写补 fsync、serve 写失败独立退避、
+  linger 交接失败回落唤醒。方案与验证见 [docs/plan-rescue-lease.md](docs/plan-rescue-lease.md)。
 
 ## 快速开始
 

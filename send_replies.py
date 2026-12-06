@@ -77,6 +77,11 @@ def atomic_write(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(data, f, ensure_ascii=False)
+        # Flush before the rename: without fsync a power cut can leave an
+        # empty or truncated .json file behind the atomic rename, and an
+        # empty processed.json replays history (every message re-answered).
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
