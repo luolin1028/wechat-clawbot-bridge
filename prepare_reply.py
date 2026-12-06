@@ -14,11 +14,21 @@ the hook wakes at most one rescue worker per 120 s window instead of one
 per tick. Self-heal: a message that is freshly in-progress but missing
 from to_reply.json gets its task re-created.
 
-Prints {"count": N, "message_ids": [...], "added": [...]} where N is
-the number of messages in to_reply.json after merging and "added" lists
-the ids newly inserted into to_reply.json by this run (self-healed
-tasks are not counted: they were queued before, so they may already
-have been acknowledged). Exit 0 unless files are broken.
+Each task carries a "tier" (2026-12-06 speed fix): "light" for plain
+greetings / acknowledgements / laughter / pure emoji with no image, no
+task verb and no deictic word; everything else is "full". The tier is
+decided here, in the scheduler, never by the worker judging itself
+(by the time the worker starts, its context is already loaded, so a
+prompt-level judgement would be too late). Conservative on purpose:
+a complex task sent down the light path costs correctness, a simple
+greeting sent down the full path only costs speed.
+
+Prints {"count": N, "message_ids": [...], "added": [...],
+"tiers": {"light": n, "full": m}} where N is the number of messages
+in to_reply.json after merging and "added" lists the ids newly inserted
+into to_reply.json by this run (self-healed tasks are not counted: they
+were queued before, so they may already have been acknowledged).
+Exit 0 unless files are broken.
 """
 import fcntl
 import json
@@ -53,6 +63,75 @@ def load_stale_secs():
 
 
 STALE_SECS = load_stale_secs()
+
+
+# --- Tier classification (2026-12-06 speed fix) ---------------------------
+# Light only when the message is plainly a greeting / acknowledgement /
+# laughter / pure emoji. Anything else is full.
+LIGHT_TOKENS_2 = ("你好", "您好", "在吗", "在么", "哈喽", "好的", "收到",
+                  "谢谢", "谢了", "哈哈", "嘿嘿", "呵呵", "嘻嘻", "嗯嗯")
+LIGHT_TOKENS_1 = ("在", "嗨", "嗯", "好", "哈", "嘿", "呵", "嘻")
+LIGHT_LATIN = ("hello", "hi", "ok")
+# Any of these in the text means the user wants something done.
+TASK_VERBS = ("查", "帮", "发", "改", "做", "部署", "装", "写", "搜",
+              "找", "买", "订")
+# Deictic words: the reply needs earlier context to make sense.
+DEIXIS = ("上次", "之前", "刚才", "这个", "那个", "那")
+TRAILING_PARTICLES = ("呀", "啊", "哦", "呢", "吧", "啦", "哟", "哇")
+_STRIP_CHARS = set(" \t\n\r。，、；：？！·…—-「」『』（）《》〈〉\"'“”‘’"
+                   "!?.,;:()[]{}~～")
+
+
+def _is_emoji(ch):
+    o = ord(ch)
+    return (0x1F000 <= o <= 0x1FAFF or 0x2600 <= o <= 0x27BF
+            or 0x2B00 <= o <= 0x2BFF or o in (0xFE0F, 0x200D, 0x20E3))
+
+
+def _segment_light(s):
+    """True if s can be split entirely into light greeting tokens."""
+    tokens = sorted(
+        list(LIGHT_TOKENS_2) + list(LIGHT_LATIN) + list(LIGHT_TOKENS_1),
+        key=len, reverse=True)
+    i = 0
+    while i < len(s):
+        for tok in tokens:
+            if s.startswith(tok, i):
+                i += len(tok)
+                break
+        else:
+            return False
+    return i > 0
+
+
+def classify_tier(text, has_image):
+    """'light' or 'full'. Conservative: only explicitly simple -> light."""
+    if has_image:
+        return "full"
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    raw = text.strip()
+    if not raw:
+        return "full"
+    for v in TASK_VERBS:
+        if v in raw:
+            return "full"
+    for d in DEIXIS:
+        if d in raw:
+            return "full"
+    nospace = "".join(ch for ch in raw if not ch.isspace())
+    if nospace and all(_is_emoji(ch) for ch in nospace):
+        return "light"
+    norm = "".join(ch for ch in raw.lower()
+                   if ch not in _STRIP_CHARS and not _is_emoji(ch))
+    while norm and norm.endswith(TRAILING_PARTICLES):
+        for p in TRAILING_PARTICLES:
+            if norm.endswith(p):
+                norm = norm[:-len(p)]
+                break
+    if not norm:
+        return "full"
+    return "light" if _segment_light(norm) else "full"
 
 
 def load_json(path, default):
@@ -120,6 +199,9 @@ def main():
             if mid in processed_set:
                 continue  # already answered; drop from the task list
             merged_ids.add(mid)
+            if e.get("tier") not in ("light", "full"):
+                e["tier"] = classify_tier(e.get("text", ""),
+                                          bool(e.get("image_paths")))
             merged.append(e)
             # A pending task that is not fresh in processing.json means the
             # worker that owned it died. Keep the task (never wipe) and
@@ -135,12 +217,17 @@ def main():
             mid = str(mid)
             if mid in processed_set or mid in fresh or mid in merged_ids:
                 continue
-            merged.append({
+            task = {
                 "message_id": mid,
                 "from_user_id": entry.get("from_user_id", ""),
                 "context_token": entry.get("context_token", ""),
                 "text": entry.get("text", ""),
-            })
+                "tier": classify_tier(entry.get("text", ""),
+                                      bool(entry.get("image_paths"))),
+            }
+            if entry.get("image_paths"):
+                task["image_paths"] = list(entry["image_paths"])
+            merged.append(task)
             merged_ids.add(mid)
             processing[mid] = now
             added.append(mid)
@@ -156,12 +243,17 @@ def main():
             entry = by_id.get(mid) or by_id.get(str(mid))
             if not entry:
                 continue
-            merged.append({
+            task = {
                 "message_id": mid,
                 "from_user_id": entry.get("from_user_id", ""),
                 "context_token": entry.get("context_token", ""),
                 "text": entry.get("text", ""),
-            })
+                "tier": classify_tier(entry.get("text", ""),
+                                      bool(entry.get("image_paths"))),
+            }
+            if entry.get("image_paths"):
+                task["image_paths"] = list(entry["image_paths"])
+            merged.append(task)
             merged_ids.add(mid)
 
         atomic_write(PROCESSING, processing)
@@ -169,9 +261,12 @@ def main():
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+    tiers = {"light": 0, "full": 0}
+    for t in merged:
+        tiers["light" if t.get("tier") == "light" else "full"] += 1
     print(json.dumps({"count": len(merged),
                       "message_ids": [t["message_id"] for t in merged],
-                      "added": added},
+                      "added": added, "tiers": tiers},
                      ensure_ascii=False))
     return 0
 
