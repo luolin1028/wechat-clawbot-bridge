@@ -284,3 +284,133 @@ notifications are sent directly by the main agent via
   server during login) is ever contacted.
 - The token lives only in `auth.json`. Keep it out of logs, chat,
   memory files, and command lines shown to the user.
+
+## Update 2026-12-06 (16:52 CST)
+
+### Solved
+
+- **Image receiving (2026-12-03 17:40, live-verified).** `bridge.py
+  serve` no longer skips images: it downloads every type-2 image
+  item and AES-128-ECB decrypts it (openssl, PKCS#7 stripped and
+  validated) to `images/<message_id>_<idx>.<ext>` (magic-byte
+  extension, chmod 600); the inbox entry carries `image_paths` and
+  `prepare_reply.py` passes them through to `to_reply.json`, so the
+  worker opens the image before replying. A real user test image
+  arrived and the worker saw its content. One attempt, 30 s timeout,
+  no retry: a failed download is logged only and the message is
+  still queued without the image.
+- **Serve outage 2026-12-06 11:52-13:16.** The machine restarted /
+  swapped and `/etc/systemd/system` was wiped (it does not persist
+  with the home directory), so the systemd unit was gone and serve
+  (pid 34184) stopped on SIGTERM with no supervisor to restart it;
+  the old hook watchdog had already been turned off at deploy time.
+  About 1 h 20 min down (last real message 11:36). A manual restart
+  at 13:02 also died around 13:13 with repeated `getUpdates` 403s
+  (transient; a direct urllib probe at 13:13 was already through).
+  Fixed 13:15-13:16 by re-installing the unit from the repo main
+  branch (daemon-reload, enable, start); serve pid 27340, active,
+  heartbeat normal, no `getUpdates` errors. **Second outage
+  13:57:** the machine swapped again, serve pid 27340 stopped on
+  SIGTERM and the unit was wiped again; the watchdog found it at
+  14:01 and restored the unit from the home-directory backup and
+  restarted serve (pid 3072, heartbeat normal by 14:02:28) — about
+  4 minutes. Lesson: the unit file must also live in the persistent
+  home directory (`wechat-clawbot-bridge/systemd/`), which it now
+  does.
+- **Supervision changed 2026-12-06 14:40: systemd to direct
+  process.** The machine swaps about every 2 h and clears `/etc`
+  every time, so a systemd unit is a recurring single point of
+  failure. Serve now runs as a direct background process (`setsid
+  nohup python3 bridge.py serve`, verified to survive after the
+  launching exec exits); the systemd unit is disabled and removed
+  from `/etc` (kept in the repo as a fallback for a stable server).
+  The 1-minute watchdog (formerly a cron, now the light hook
+  `wechat-clawbot-serve`, every 120 s) checks the process with
+  `pgrep` AND a fresh heartbeat in `serve.log` within 2 minutes, and
+  kills by PID and restarts on dead or wedged. Serve pid 25853
+  verified 14:41-14:42: serving normal, heartbeat normal, no
+  `getUpdates` errors. `README.md` and `AGENTS.md` in the repo were
+  already updated for this on 2026-12-06 14:47-14:48 (direct
+  process, no systemd; step 3 is now `setsid nohup`).
+- **Tiered context + linger fix (2026-12-06 afternoon).**
+  `prepare_reply.py` now assigns a tier in the scheduler:
+  "light" only for plain greetings / acknowledgements / laughter /
+  pure emoji with no image, no task verb and no deictic word;
+  everything else is "full". The tier is decided in the scheduler,
+  never by the worker judging itself (by the time the worker starts,
+  its context is already loaded). `linger_watch.py` writes a
+  heartbeat (`linger_alive.json`, refreshed every poll); the inbox
+  hook checks the heartbeat before waking and hands new messages to
+  a live lingering worker instead of waking a second one. New
+  `reply_and_linger.py` folds send + wait into one step (send via
+  `send_replies.py`, then wait up to 240 s for a follow-up), so a
+  worker cannot reply and exit without entering linger.
+  `stale_secs` 240 -> 120 (a live worker touches its in-progress
+  mark every 60 s, so 120 s untouched means dead; a 148 s slow
+  reply that keeps touching is not mistaken for dead). The hook
+  only wakes when `to_reply.json` is non-empty (no empty wake
+  burning a generation slot). The hook prompt was trimmed by 307
+  words with `updated_at_ms` bumped (a hook-definition change
+  without the bump is silently ignored — the runtime keeps using
+  the cached old prompt). Verified: linger pickup works, hot path
+  17-22 s; a light "in test" reply went out 8 s after start; a
+  later injected test took 65 s (linger pickup, 24 s after start).
+- **Quota saving (2026-12-06 15:31-15:47).** The two 1-minute
+  crons that woke a full agent (approval reminder, serve watchdog)
+  were replaced by light hooks and the crons deleted:
+  `approval-quiet-watch` (bash every 60 s, wakes a checker only
+  when an agent session has been quiet for 60 s) and
+  `wechat-clawbot-serve` (bash every 120 s, pgrep + heartbeat
+  freshness). No agent is woken unless something actually needs
+  one. Remaining agent-waking schedules are hourly / daily only.
+
+### Unsolved
+
+- **`getUpdates` "Remote end closed connection without response"
+  storms.** Frequent on 2026-12-06 16:47: serve pid 2728 alive
+  with a fresh heartbeat, but the error repeats every 1-2 min with
+  a 5 s backoff. The same error precedes serve deaths, but it is
+  caught and retried and cannot by itself kill serve; the cause is
+  unconfirmed, server-side.
+- **Serve dies about every 2 h.** The machine swaps about every
+  2 h and clears `/etc`; the watchdog window is now about 1 min,
+  but a gap remains between a swap and the next watchdog tick.
+  A fully automatic reinstall on boot has not been found for this
+  host.
+- **Memory is the hard constraint.** Total 7.7 GB; the Balloon
+  driver holds 6.29 GB (host-controlled, no guest-side interface),
+  processes use only about 500 MB, usable is about 1.64 GB with
+  about 170 MB free. Cold start was 61-195 s while memory was
+  full; the linger effective window is only minutes, not 30 min
+  (documented as such in README/AGENTS.md). Mitigations are
+  limited to shortening blind waits and avoiding duplicate wakes.
+- **Typing ticket cache never hits.** The cache is keyed by
+  `context_token`, which differs per message, so it can never hit.
+  Fix by keying by user id if typing is ever re-enabled. Typing
+  stays disabled per user request (it never showed on the user's
+  side).
+- **Gemini key cannot be handed to opencode.** The key lives in
+  the secure vault and cannot be read back; the connector doc
+  states it must not be given to opencode. Reviews stay via the
+  `gemini_call.py` helper, default `gemini-3.5-flash-lite`.
+
+### New (2026-12-06)
+
+- **opencode moved to Hoody (2026-12-06 16:32).** opencode v2.4.3
+  with its config copied to the Hoody machine, systemd service
+  `opencode.service` autostart, bound to 127.0.0.1:4096. Tested
+  1+1=2 and 2+2=4 in about 17-23 s. Local calls go via
+  `ask-hoody-opencode.sh` over SSH to Hoody; no opencode runs
+  locally now. The serve password is regenerated on every start
+  and read from the serve log; the password in `service.json` is
+  stale and must not be used.
+- **opencode default changed (2026-12-06 16:38).** The default
+  model is now opencode's own free DeepSeek
+  (`opencode/deepseek-v4.1-flash-free`); TokenRouter is the backup.
+  GPT (`xingchi/gpt-6.1-sol`) is configured on Hoody opencode and
+  verified 1+1=2. The old default is backed up on Hoody at
+  `/root/opencode_ask.py.bak-20261206-tokenrouter`, so the change
+  is revertible.
+- **Cloady merged subscription source expired (2026-12-06
+  16:44).** The merged subscription falls back to Hoody-only
+  nodes until a new source is added.
