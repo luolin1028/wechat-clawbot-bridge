@@ -15,11 +15,12 @@
 - `bridge.py serve` 长轮询收微信消息，写入 `inbox.jsonl`
 - Hook 每 5 秒检查未回消息，再唤醒 Muse worker。即时确认（`kind=ack`，不标已处理）已移到 serve：消息落 inbox 后按批只发一条。运行机默认关闭（`ack_immediate=false`，2026-12-02 用户定），改 true 重启 serve 即开
 - 长任务用 `kind=status` 报真实进度；worker 每约 60 秒刷新 `processing` 心跳，避免被当成死掉而救援抢占
-- worker 回完 linger（闲 1800 秒 / 总共 60 分钟，2026-12-02 起上线测试），跟进消息走热路径；实测 worker 有时回完直接结束、不 linger，延长是否生效仍在观察
+- worker 回完 linger（闲 1800 秒 / 总共 60 分钟，2026-12-02 起上线测试），跟进消息走热路径；2026-12-06 速度改造：`linger_watch.py` 写 `linger_alive.json` 心跳、hook 有存活 linger 时只做 `prepare_reply.py` 交给它、不再唤醒新 worker、发送与等待合进 `reply_and_linger.py`（单次等 240 秒、循环续跑）。实测有效窗口只有几分钟（worker 执行提前结束、连带杀掉等待子进程），不是 30 分钟；跟进消息热路径实测 17–22 秒
+- 分级上下文（2026-12-06）：`prepare_reply.py` 按硬规则给每条任务标 `tier`：纯打招呼/应答/表情/哈哈、无图片、无任务动词、无指代词才走 `light`，其余一律 `full`。`light` 任务 worker 不读 MEMORY.md 与目标文件、简短回；信息不够时先读需要的再回。注意：运行机启动 worker 时会自动注入站内上下文（MEMORY.md 等），轻量省的是 worker 额外读文件和长推理，不是启动注入本身，别夸大提速效果
 - 发文字、发图/文件/视频（getuploadurl + AES-128-ECB + CDN 上传）
 - 防重复发送：跨进程 `sending.json` 认领 + 发送出口 0/2/3 契约（0 已发、2 确定未发可重试、3 送达未知不重试）
 - serve 直接以后台进程跑，由 1 分钟守望 cron 监督（进程没了或 2 分钟没心跳就拉起；2026-12-06 改用此方案——systemd 单元放 `/etc`，机器换机即被清掉），旧 hook 看门狗已停用
-- 超时常量集中在 `bridge_config.json`（`stale_secs` 240、`worker_touch_secs` 60、`serve_heartbeat_secs` 60），`prepare_reply.py`、hook、心跳共用，不再各写各的
+- 超时常量集中在 `bridge_config.json`（`stale_secs` 240、`worker_touch_secs` 60、`serve_heartbeat_secs` 60、`linger_heartbeat_secs` 30），`prepare_reply.py`、hook、心跳共用，不再各写各的
 
 ## 架构
 
@@ -72,6 +73,8 @@ python3 bridge.py serve        # 长轮询收消息
 
 2026-12-06 11:30 部署 `fix/leftover-issues` 后验证（注入测试消息）：hook 约 6 秒唤醒，wake→started 6 秒，注入后 13 秒回复发出。部署后头三条真消息（11:36 前后）全部正常走通，其中一条 wake→started 仅 2 秒。2026-12-06 下午监督方式已改：11:52 与 13:57 两次换机把 `/etc` 下的 systemd 单元清掉、serve 各断 1 小时 20 分钟与 4 分钟，现改用直接后台进程加 1 分钟守望 cron，不再依赖 `/etc`。
 
+2026-12-06 下午速度改造验证（注入 + 真消息）：分级 `light`（“在吗”）一次唤醒、tier 正确、worker 启动后 8 秒发出（但 wake→started 当日 61–195 秒，总计 204 秒）；hook 的 linger 交接实测触发 5 次，跟进消息三次无新 wake 直接由 linger 拾取、热路径 39 秒→22 秒→17 秒；单次 `linger_watch` 前台实测可跑满 600 秒，说明早死不是 exec 超时，是 worker 执行本身提前结束。冷启动 wake→started 当日 61–195 秒（早前 8–13 秒），是剩余大头，桥代码降不了。
+
 ## 瓶颈（按影响排序，都有证据）
 
 1. **Worker 冷启动 / 首轮**（仍在）：唤醒→发出 19–108s，占总耗时 73–92%。同一时段可 12s 可 108s。慢在运行时拉起 worker，不是发图、typing、提示词或发送的问题。`worker_times.jsonl` 打点已上线：wake→started 中位数 16 秒，约三分之一超过 40 秒，最长 914 秒（2026-12-02–12-06 生产数据）。单靠桥代码降不了这段时间。
@@ -91,7 +94,7 @@ python3 bridge.py serve        # 长轮询收消息
 - [x] **状态汇报**：长任务走 `kind=status`，终态只发一次；禁止把「我在做」写成无 kind 的终态（否则真结果会被去重丢掉）。
 - [x] **Linger 漏接（08:56）**：`linger_watch.py` 不再把启动时已在 inbox 的未处理消息当成已知。
 - [x] **Worker 启动打点**：hook 写 `wake`，worker 首动作写 `started`。
-- [ ] **Linger 延长验证**：数字已改为闲 1800 秒 / 总 60 分钟（2026-12-02 上线测试）。但实测 worker 有时回完直接结束、不 linger；一次长任务还触发了每 240 秒的救援唤醒。延长是否真省了冷启动，需看真实使用。
+- [ ] **Linger 延长验证**：数字已改为闲 1800 秒 / 总 60 分钟（2026-12-02 上线测试）。2026-12-06 速度改造（心跳 + hook 交接 + 发等合一）后，跟进消息三次无新 wake 直接由 linger 拾取、热路径 17–22 秒；但 worker 执行提前结束、等待子进程连带被杀，实测有效窗口只有几分钟（多数 1–3 分钟），不是 30 分钟。冷启动 wake→started 当日 61–195 秒（早前 8–13 秒），是剩余大头，桥代码降不了。
 - [ ] **serve 死因定性**：仪表已跑 4 天：仍约每 2 小时死一次，死前常是 getUpdates error、无 FATAL、无信号记录（仅 12-03 一次 SIGTERM），RSS 稳定、OOM 计数读不到。2026-12-06 查明一部分是机器换机（约每 2 小时一次，收 SIGTERM）；监督已改成直接后台进程加 1 分钟守望 cron。仍未定性，部署后观察重启间隔。
 - [ ] **Worker 冷启动本身**：打点已有（wake→started 中位数 16 秒，约三分之一超过 40 秒，最长 914 秒）；极简上下文对照和常驻寿命必须在真实运行时测。桥代码降不了 19–108s。
 - [ ] **隔夜第一条**：只有常驻 worker 能覆盖隔夜 8 小时，linger 60 分钟不够。但常驻已决定不做（2026-12-06 用户定：容易出岔子），隔夜第一条只能接受冷启动，即时确认是唯一的缓解。
