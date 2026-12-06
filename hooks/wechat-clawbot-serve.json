@@ -3,7 +3,7 @@
   "id": "wechat-clawbot-serve",
   "enabled": true,
   "script_path": "~/hooks/scripts/wechat-clawbot-serve.sh",
-  "prompt": "The WeChat ClawBot bridge serve loop is dead (the long-poll process that receives WeChat messages stopped). Restart it: first cd ~/workspace/wechat-clawbot-bridge as its own command, then run setsid nohup python3 bridge.py serve >> serve.log 2>&1 < /dev/null & as its own command (append, never overwrite: the previous run's traceback is the crash evidence; do not chain the cd and the background launch with && before &, or the pid will be wrong). Then verify with ps aux | grep '[b]ridge.py serve' and tail serve.log and bridge.log for a fresh 'serving' line. If it fails to stay up, check bridge.log for the error and check auth with python3 bridge.py status, and report the failure instead of restarting in a loop. Summarize what you did in your execute summary.",
+  "prompt": "The WeChat ClawBot bridge serve loop is dead or wedged (the long-poll process that receives WeChat messages stopped, or its heartbeat in serve.log is stale). The wake payload names the status (dead or wedged) and the stale pid (0 when there is none). Restart it: if the payload pid is non-zero, kill exactly that PID first (kill by PID only, never pkill -f). Then cd ~/workspace/wechat-clawbot-bridge as its own command, then run setsid nohup python3 bridge.py serve >> serve.log 2>&1 < /dev/null & as its own command (append, never overwrite: the previous run's traceback is the crash evidence; do not chain the cd and the background launch with && before &, or the pid will be wrong). Wait 20 seconds, then verify with ps aux | grep '[b]ridge.py serve' and tail serve.log for a fresh 'serving' line AND a fresh heartbeat line for the new PID. If it fails to stay up, check bridge.log for the error and check auth with python3 bridge.py status, and report the failure instead of restarting in a loop. Summarize what you did in your execute summary. Do not touch bridge.py, auth.json or bridge_config.json, and do not re-enable any systemd unit.",
   "poll_interval_secs": 120,
   "script_timeout_secs": 600,
   "delivery": {
@@ -11,5 +11,5 @@
   },
   "presentation_locale": "zh-CN",
   "created_at_ms": 1796100413450,
-  "updated_at_ms": 1796100443167
+  "updated_at_ms": 1796543163933
 }
