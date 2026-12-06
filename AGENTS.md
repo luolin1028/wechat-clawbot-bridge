@@ -76,16 +76,41 @@ wake dominates; wake-to-started median 16 s in production).
 ## 6. Behavior notes (do not change without the user)
 
 - `bridge_config.json` is the single source of truth for timeouts
-  (`stale_secs` 240, `worker_touch_secs` 60, `serve_heartbeat_secs` 60)
-  and for `ack_immediate` (default true: serve sends one batched
-  "received" ack per batch the moment messages land in inbox).
+  (`stale_secs` 240, `worker_touch_secs` 60, `serve_heartbeat_secs` 60,
+  `linger_heartbeat_secs` 30) and for `ack_immediate` (default false:
+  the user decided a confirmation on every message is noise; set true
+  and restart serve to enable one batched ack per batch).
 - Never send status lines ("Muse 已启动，正在执行。" or similar).
 - Typing indicator is disabled (it never showed on the user's side).
 - Linger: after replying, the worker waits up to 1800 s idle / 3600 s
-  total for follow-ups via `linger_watch.py`.
-- Replies go through `send_replies.py` only — never call
-  `bridge.py send` directly (two workers racing the same message both
-  delivered it once, 2026-12-02).
+  total for follow-ups. The wait is folded into the send step:
+  `reply_and_linger.py` sends via `send_replies.py` and then waits
+  (240 s per call, loop until the idle/total budget is spent, then
+  `reply_and_linger.py --done` to clear the heartbeat). `linger_watch.py`
+  writes `linger_alive.json` while waiting; the inbox hook hands new
+  messages to a live lingering worker instead of waking a second one.
+  Measured effective window is only a few minutes (typically 1-3 min):
+  worker executions end early and take their waiting child down with
+  them, so the 30 min / 60 min numbers are design targets, not what
+  was observed. A single foreground `linger_watch` was verified to run
+  a full 600 s, so this is not an exec timeout.
+- Tier: `prepare_reply.py` tags every task `light` or `full` by hard
+  rules (light only for a plain greeting / acknowledgement / laughter /
+  pure emoji with no image, no task verb, no deictic word; everything
+  else is full). A light task is answered briefly from the message
+  itself without reading MEMORY.md or goal files; if information is
+  missing, read the specific thing needed first, then reply. Note: the
+  runtime injects site context (MEMORY.md etc.) when it starts a
+  worker, so the light tier saves the worker's own file reads and long
+  reasoning, not the startup injection — do not overstate the speedup.
+- Hook definitions: when you edit `hooks/wechat-clawbot-inbox.json`, bump
+  `updated_at_ms` to the current time, or the runtime keeps using its
+  cached copy of the prompt and your change never reaches newly woken
+  workers (observed 2026-12-06: a prompt edit without the bump was
+  ignored for a worker woken minutes later).
+- Replies go through `reply_and_linger.py` (which calls
+  `send_replies.py`) only — never call `bridge.py send` directly (two
+  workers racing the same message both delivered it once, 2026-12-02).
 
 ## 7. Never commit
 
