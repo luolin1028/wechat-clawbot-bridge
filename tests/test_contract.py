@@ -747,10 +747,13 @@ class SendDurabilityTests(unittest.TestCase):
         import send_replies  # noqa: E402
         self.sr = send_replies
         self._saved = {n: getattr(send_replies, n)
-                       for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY")}
+                       for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY",
+                                 "LOCK", "SENDING")}
         send_replies.JOURNAL = str(self.tmp / "sending_lines.jsonl")
         send_replies.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
         send_replies.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
+        send_replies.LOCK = str(self.tmp / ".state.lock")
+        send_replies.SENDING = str(self.tmp / "sending.json")
 
     def tearDown(self):
         for name, value in self._saved.items():
@@ -834,6 +837,72 @@ class SendDurabilityTests(unittest.TestCase):
         lines = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertEqual(json.loads(lines[0])["state"], "media-dropped")
+
+    def test_media_retry_claim_blocks_second_sender(self):
+        """Two senders must not both retry the same parked image."""
+        self.sr.queue_media_retry(self._parked("m10"), rc=2)
+        entry = self.sr.load_media_retry()[0]
+        claimed, skipped = self.sr.claim_media_retry_entries([entry])
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(skipped, [])
+        calls = []
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m10": ("u1", "t10")},
+            send=lambda r, c: calls.append(1) or 0, claim=True)
+        self.assertEqual(calls, [])          # the live claim blocked it
+        self.assertEqual(sent, [])
+        self.assertEqual(kept, ["m10"])   # still queued, not counted as an attempt
+        self.assertEqual(self.sr.load_media_retry()[0]["attempts"], 0)
+
+    def test_media_retry_no_contact_gives_up_after_max(self):
+        self.sr.queue_media_retry(self._parked("m11"), rc=2)
+        for _ in range(self.sr.MEDIA_RETRY_MAX_ATTEMPTS - 1):
+            sent, kept, dropped = self.sr.drain_media_retry(
+                {}, send=lambda r, c: 0)
+            self.assertEqual(dropped, [])
+            self.assertEqual(len(kept), 1)
+        sent, kept, dropped = self.sr.drain_media_retry({}, send=lambda r, c: 0)
+        self.assertEqual([e["message_id"] for e in dropped], ["m11"])
+        self.assertEqual(self.sr.load_media_retry(), [])
+        line = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()[-1]
+        self.assertEqual(json.loads(line)["state"], "media-dropped")
+
+    def test_only_terminal_lines_are_parked(self):
+        """A late "已收到" must never follow the answer."""
+        mixed = {"m12"}
+        self.assertTrue(self.sr.retry_parkable(
+            {"message_id": "m12", "kind": "final", "text": ""}, mixed))
+        self.assertFalse(self.sr.retry_parkable(
+            {"message_id": "m12", "kind": "ack", "text": "已收到"}, mixed))
+        self.assertFalse(self.sr.retry_parkable(
+            {"message_id": "m12", "kind": "status", "text": "..."}, mixed))
+        self.assertFalse(self.sr.retry_parkable(
+            {"message_id": "other", "kind": "final", "text": ""}, mixed))
+
+    def test_journal_compaction_keeps_unresolved_claims(self):
+        now = int(time.time())
+        rows = []
+        for i in range(10):
+            rows.append({"ckey": "old%d" % i, "state": "sent",
+                         "at": now - self.sr.JOURNAL_MAX_AGE_SECS - 60})
+        rows.append({"ckey": "recent", "state": "sent", "at": now - 60})
+        rows.append({"ckey": "lost", "state": "claimed",
+                     "at": now - self.sr.JOURNAL_MAX_AGE_SECS - 999,
+                     "expires_ts": now - 900, "pid": 999999})
+        rows.append({"ckey": "lost", "state": "claimed",
+                     "at": now - self.sr.JOURNAL_MAX_AGE_SECS - 900,
+                     "expires_ts": now - 800, "pid": 999999})
+        self.sr.journal_append(rows)
+        self.sr.JOURNAL_COMPACT_MIN_LINES, saved = 1, self.sr.JOURNAL_COMPACT_MIN_LINES
+        try:
+            self.assertTrue(self.sr.compact_journal(now))
+        finally:
+            self.sr.JOURNAL_COMPACT_MIN_LINES = saved
+        keys = [json.loads(l)["ckey"]
+                for l in (self.tmp / "sending_lines.jsonl").read_text().splitlines()]
+        self.assertNotIn("old0", keys)
+        self.assertIn("recent", keys)
+        self.assertEqual(keys.count("lost"), 1)
 
     def test_schedule_media_retry_has_one_hop_guard(self):
         self.sr.queue_media_retry(self._parked("m6"), rc=2)

@@ -67,6 +67,12 @@ UNCONFIRMED = os.path.join(BRIDGE_DIR, "unconfirmed_sends.jsonl")
 MEDIA_RETRY = os.path.join(BRIDGE_DIR, "media_retry.jsonl")
 MEDIA_RETRY_MAX_ATTEMPTS = 3
 MEDIA_RETRY_DELAY = 90
+# The journal is append-only by design; without compaction it grows for as
+# long as the bridge runs and every send_replies run re-parses the whole
+# file. Compaction keeps the last record per claim key, drops settled
+# records older than this, and never drops an unresolved "claimed" one.
+JOURNAL_COMPACT_MIN_LINES = 5000
+JOURNAL_MAX_AGE_SECS = 7 * 86400
 
 # Non-terminal kinds: sending them must never close the message.
 KIND_RANK = {"ack": 0, "status": 1, "final": 2}
@@ -229,7 +235,79 @@ def recover_journal(now=None):
                 os.fsync(f.fileno())
         except OSError:
             pass
+    compact_journal(now)
     return lost
+
+
+def compact_journal(now=None):
+    """Keep the journal bounded without losing an unresolved claim.
+
+    recover_journal only ever looks at the LAST record per claim key, so
+    dropping superseded records changes no decision. Settled records older
+    than JOURNAL_MAX_AGE_SECS are dropped for good; a record still marked
+    "claimed" is always kept, however old, because that is the only
+    evidence that a reply may have been lost.
+
+    Runs only when the file is large, and rewrites atomically: the journal
+    is the crash-forensics log, it must never be left half-written.
+    """
+    now = int(time.time() if now is None else now)
+    try:
+        with open(JOURNAL, encoding="utf-8") as f:
+            lines = [ln for ln in f.read().splitlines() if ln.strip()]
+    except OSError:
+        return False
+    if len(lines) < JOURNAL_COMPACT_MIN_LINES:
+        return False
+    last = {}
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        key = rec.get("ckey") or ("anon:%s" % rec.get("at"))
+        last[key] = rec
+    kept = []
+    for rec in last.values():
+        if rec.get("state") == "claimed":
+            kept.append(rec)
+            continue
+        try:
+            at = int(rec.get("at") or 0)
+        except (TypeError, ValueError):
+            at = 0
+        if now - at <= JOURNAL_MAX_AGE_SECS:
+            kept.append(rec)
+    tmp = JOURNAL + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for rec in kept:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, JOURNAL)
+        return True
+    except OSError:
+        return False
+
+
+def retry_parkable(row, mixed):
+    """True for a failed line that belongs in the media retry queue.
+
+    Only terminal lines. An ack/status that failed for a message whose
+    answer already went out must not be sent minutes later: "已收到指令，
+    正在唤醒 Muse。" arriving after the answer is worse than losing the
+    confirmation. Such a row stays in replies.jsonl, and the next run drops
+    it because the message is already in processed.json.
+    """
+    try:
+        mid = row["message_id"]
+    except (KeyError, TypeError):
+        return False
+    kind = row.get("kind") or "final"
+    return kind == "final" and mid in mixed
 
 
 def send_line(r, contact):
@@ -291,7 +369,70 @@ def queue_media_retry(rows, rc=None):
     return entries
 
 
-def drain_media_retry(lookup, send=None):
+def media_retry_key(entry):
+    return "%s|retry|%s" % (str(entry.get("message_id")),
+                            entry.get("media_cmd") or "text")
+
+
+def _load_sending(now):
+    sending = load_json(SENDING, {})
+    if not isinstance(sending, dict):
+        sending = {}
+    return {k: v for k, v in sending.items()
+            if isinstance(v, dict) and isinstance(v.get("at"), int)
+            and (v.get("expires_ts") or v["at"] + CLAIM_TTL_SECS) > now}
+
+
+def claim_media_retry_entries(entries):
+    """Claim retry lines the same way replies.jsonl lines are claimed.
+
+    Without this, two senders that start at the same time (the worker's
+    reply_and_linger and the 90 s scheduled retry, or a serve-triggered ack
+    sender) both drain the queue and both send the same image: exactly the
+    duplicate this project treats as the one forbidden outcome. Claims live
+    in sending.json under their own keys and expire after one media send.
+    """
+    lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        now = int(time.time())
+        sending = _load_sending(now)
+        expires = now + SEND_TIMEOUT_MEDIA + 120
+        claimed, skipped = [], []
+        for e in entries:
+            if not isinstance(e, dict) or not e.get("message_id"):
+                continue
+            ckey = media_retry_key(e)
+            if ckey in sending:
+                skipped.append(e)
+                continue
+            sending[ckey] = {"at": now, "by": os.getpid(),
+                             "expires_ts": expires}
+            claimed.append(e)
+        atomic_write(SENDING, sending)
+        return claimed, skipped
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def release_media_retry_entries(entries):
+    """Release retry claims so a failed line can be attempted again."""
+    lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        sending = load_json(SENDING, {})
+        if isinstance(sending, dict):
+            for e in entries:
+                if isinstance(e, dict) and e.get("message_id"):
+                    sending.pop(media_retry_key(e), None)
+            atomic_write(SENDING, sending)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def drain_media_retry(lookup, send=None, claim=False):
     """Retry parked lines; give up visibly after MEDIA_RETRY_MAX_ATTEMPTS.
 
     Returns (sent_ids, kept_ids, dropped). A dropped line is appended to
@@ -302,15 +443,28 @@ def drain_media_retry(lookup, send=None):
     entries = load_media_retry()
     if not entries:
         return [], [], []
+    busy = []
+    if claim:
+        entries, busy = claim_media_retry_entries(entries)
     sent_ids, kept, dropped = [], [], []
+    # Lines another live run is retrying stay queued without counting an
+    # attempt: nothing was tried, and counting would burn the 3-attempt
+    # budget on a race.
+    kept.extend(busy)
     for e in entries:
         if not isinstance(e, dict) or not e.get("message_id"):
             continue
         mid = str(e["message_id"])
         contact = lookup.get(mid)
         if not contact or not contact[0] or not contact[1]:
+            # Same cap as a failed send: an entry whose contact never
+            # appears used to be kept forever, so the queue and the file
+            # grew without bound and every run retried it.
             e["attempts"] = int(e.get("attempts") or 0) + 1
-            kept.append(e)
+            if e["attempts"] >= MEDIA_RETRY_MAX_ATTEMPTS:
+                dropped.append(e)
+            else:
+                kept.append(e)
             continue
         rc = send(e, contact)
         journal_append([{"ckey": "%s|retry" % mid, "at": int(time.time()),
@@ -326,6 +480,8 @@ def drain_media_retry(lookup, send=None):
         else:
             kept.append(e)
     atomic_write(MEDIA_RETRY, kept)
+    if claim and entries:
+        release_media_retry_entries(entries)
     if dropped:
         try:
             with open(UNCONFIRMED, "a", encoding="utf-8") as f:
@@ -412,7 +568,7 @@ def main():
 
     # Parked media lines are retried here, before new claims: they belong
     # to replies the user already received in part.
-    retried, retry_kept, retry_dropped = drain_media_retry(lookup)
+    retried, retry_kept, retry_dropped = drain_media_retry(lookup, claim=True)
 
     # Claim the lines under the lock: dedupe, drop already-processed,
     # drop acks already confirmed (acked.json), drop anything another
@@ -616,7 +772,7 @@ def main():
         # A mixed failure must not go back into replies.jsonl (that means
         # "still needs an answer" and would re-compose the delivered part);
         # it goes to the retry queue only.
-        retry_rows = [r for r in requeue if r["message_id"] in mixed]
+        retry_rows = [r for r in requeue if retry_parkable(r, mixed)]
         requeue = [r for r in requeue if r["message_id"] not in mixed]
         if retry_rows:
             queue_media_retry(retry_rows)
