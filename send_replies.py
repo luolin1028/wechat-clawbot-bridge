@@ -60,7 +60,10 @@ ACKED = os.path.join(BRIDGE_DIR, "acked.json")
 # slow but live sender.
 SEND_TIMEOUT_TEXT = 180
 SEND_TIMEOUT_MEDIA = 360
-CLAIM_TTL_SECS = 420
+CLAIM_TTL_SECS = 420   # floor: covers one 360 s media send plus slack
+MAX_CLAIM_TTL_SECS = 1800  # same ceiling reply_and_linger.py uses
+JOURNAL = os.path.join(BRIDGE_DIR, "sending_lines.jsonl")
+UNCONFIRMED = os.path.join(BRIDGE_DIR, "unconfirmed_sends.jsonl")
 
 # Non-terminal kinds: sending them must never close the message.
 KIND_RANK = {"ack": 0, "status": 1, "final": 2}
@@ -111,6 +114,121 @@ def read_lines(path):
     return out
 
 
+def claim_ttl_secs(batch_size, media_count=0):
+    """How long a claim stays valid: at least as long as its batch can take.
+
+    A flat TTL only ever covers one send. reply_and_linger.py allows
+    "120 + 180 x n" seconds for a batch of n lines and a single media line
+    can itself take 360 s, so a two-media batch can run ~840 s while its
+    claims expire after 420. Once a claim expires, a later run that meets
+    the same (message, kind) no longer treats it as claimed and can send a
+    second copy — the one thing the contract forbids. Claims therefore
+    expire after the batch's own worst case (media and text priced
+    separately) plus slack.
+    """
+    try:
+        n = max(1, int(batch_size))
+    except (TypeError, ValueError):
+        n = 1
+    try:
+        m = max(0, min(n, int(media_count)))
+    except (TypeError, ValueError):
+        m = 0
+    worst = SEND_TIMEOUT_MEDIA * m + SEND_TIMEOUT_TEXT * (n - m)
+    return max(CLAIM_TTL_SECS, min(MAX_CLAIM_TTL_SECS, worst + 120))
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def journal_append(records):
+    """Durably record what was claimed and how each send ended.
+
+    Claiming truncates replies.jsonl, so without this a process killed
+    mid-send (machine swaps every ~2 h, kills by PID) leaves the claimed
+    replies nowhere: no file, no retry, no trace. Appended and fsynced
+    before the truncation for exactly that reason. Best effort: a journal
+    failure must never block a send.
+    """
+    records = [r for r in records if r]
+    if not records:
+        return False
+    try:
+        with open(JOURNAL, "a", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return True
+    except OSError:
+        return False
+
+
+def recover_journal(now=None):
+    """Name the replies a dead run claimed but never reported an outcome for.
+
+    Reads the journal, keeps the last state per claim key, and returns the
+    ones still marked "claimed" whose owning pid is gone and whose claim is
+    older than its TTL. They are copied to unconfirmed_sends.jsonl and
+    reported, but never re-sent: after a crash an interrupted send and a
+    completed one look exactly alike, and a duplicate reply is worse than a
+    logged, visible loss.
+    """
+    now = int(time.time() if now is None else now)
+    states = {}
+    try:
+        with open(JOURNAL) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                key = rec.get("ckey")
+                if key:
+                    states[key] = rec
+    except FileNotFoundError:
+        return []
+    lost = []
+    for key, rec in states.items():
+        if rec.get("state") != "claimed":
+            continue
+        ttl = rec.get("expires_ts") or (int(rec.get("at") or 0) + CLAIM_TTL_SECS)
+        if now < ttl:
+            continue   # the run that claimed it may still be sending
+        if _pid_alive(rec.get("pid")):
+            continue
+        lost.append(rec)
+    if lost:
+        journal_append([dict(r, state="unconfirmed", reported_ts=now) for r in lost])
+        try:
+            with open(UNCONFIRMED, "a", encoding="utf-8") as f:
+                for r in lost:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass
+    return lost
+
+
 def line_key(obj):
     """(message_id, kind, media kind) for a replies.jsonl object."""
     if not isinstance(obj, dict):
@@ -128,6 +246,12 @@ def line_key(obj):
 
 
 def main():
+    # Report (never resend) whatever a dead run claimed but never finished.
+    lost = recover_journal()
+    if lost:
+        sys.stderr.write("WARNING: %d reply line(s) were claimed by a run "
+                         "that never reported an outcome; see %s\n"
+                         % (len(lost), UNCONFIRMED))
     # Contact info lookup (reads only, no lock needed).
     lookup = {}
     try:
@@ -153,6 +277,7 @@ def main():
     # lines from replies.jsonl so no other run resends them.
     claimed = []
     skipped = []
+    new_keys = []
     lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -170,7 +295,7 @@ def main():
         now = int(time.time())
         sending = {k: v for k, v in sending.items()
                    if isinstance(v, dict) and isinstance(v.get("at"), int)
-                   and v["at"] > now - CLAIM_TTL_SECS}
+                   and (v.get("expires_ts") or v["at"] + CLAIM_TTL_SECS) > now}
         seen = set()
         for r in read_lines(REPLIES):
             key = line_key(r)
@@ -200,9 +325,25 @@ def main():
                 skipped.append(mid)
                 continue
             sending[ckey] = {"at": now, "by": os.getpid()}
+            new_keys.append(ckey)
             claimed.append({"message_id": mid, "text": r.get("text", ""),
                             "kind": kind, "media_cmd": media_cmd,
-                            "media_path": media_path})
+                            "media_path": media_path, "ckey": ckey})
+        # A claim must outlive the batch it covers, not one send.
+        expires = now + claim_ttl_secs(
+            len(claimed), sum(1 for c in claimed if c.get("media_cmd")))
+        for ckey in new_keys:
+            sending[ckey]["expires_ts"] = expires
+        # Journal first, truncate second: a kill between the two would
+        # otherwise drop these replies with no record anywhere.
+        journal_append([{"ckey": c["ckey"], "state": "claimed",
+                         "at": now, "expires_ts": expires,
+                         "pid": os.getpid(),
+                         "message_id": c["message_id"],
+                         "kind": c["kind"], "text": c.get("text", ""),
+                         "media_cmd": c.get("media_cmd"),
+                         "media_path": c.get("media_path")}
+                        for c in claimed])
         atomic_write(SENDING, sending)
         open(REPLIES, "w").close()
     finally:
@@ -227,6 +368,11 @@ def main():
         kind = r["kind"]
         contact = lookup.get(mid)
         if not contact or not contact[0] or not contact[1]:
+            # Record the outcome even here: a "claimed" entry with no
+            # outcome would later be reported as a crash-loss that never
+            # happened.
+            journal_append([{"ckey": r.get("ckey"), "at": int(time.time()),
+                             "state": "dropped-no-contact"}])
             if kind == "final":
                 failed.append(mid)
             else:
@@ -250,6 +396,8 @@ def main():
             rc = proc.returncode
         except (subprocess.SubprocessError, OSError):
             rc = -1
+        journal_append([{"ckey": r.get("ckey"), "at": int(time.time()),
+                         "state": {0: "sent", 3: "unknown"}.get(rc, "failed")}])
         if kind == "final":
             if rc == 0:
                 sent.append(mid)
@@ -356,7 +504,8 @@ def main():
 
     print(json.dumps({"sent": sent, "unknown": unknown,
                       "failed": failed, "skipped": skipped,
-                      "ack_sent": ack_sent, "ack_failed": ack_failed},
+                      "ack_sent": ack_sent, "ack_failed": ack_failed,
+                      "unconfirmed": [r.get("message_id") for r in lost]},
                      ensure_ascii=False))
     return 0
 

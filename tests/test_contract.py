@@ -725,5 +725,72 @@ class RescueLeaseTests(unittest.TestCase):
         self.assertIn("time.sleep(write_retry_delay)", block)
 
 
+class SendDurabilityTests(unittest.TestCase):
+    """Claim lifetime and crash visibility in send_replies.py."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import send_replies  # noqa: E402
+        self.sr = send_replies
+        self._saved = {n: getattr(send_replies, n)
+                       for n in ("JOURNAL", "UNCONFIRMED")}
+        send_replies.JOURNAL = str(self.tmp / "sending_lines.jsonl")
+        send_replies.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(self.sr, name, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_claim_ttl_covers_whole_batch(self):
+        # reply_and_linger.py allows 120 + 180 x n for a batch; a claim
+        # that expires mid-batch lets a later run resend it.
+        for n in (1, 2, 5, 9):
+            self.assertGreaterEqual(self.sr.claim_ttl_secs(n), 120 + 180 * n)
+        self.assertGreaterEqual(self.sr.claim_ttl_secs(1),
+                                self.sr.CLAIM_TTL_SECS)
+        self.assertGreater(self.sr.claim_ttl_secs(3),
+                           self.sr.claim_ttl_secs(2))
+        self.assertLessEqual(self.sr.claim_ttl_secs(50),
+                             self.sr.MAX_CLAIM_TTL_SECS)
+        # Media is slower than text (360 s vs 180 s per line), so a batch's
+        # claim must price the two separately: two media lines can run 840 s,
+        # which the old flat 420 s TTL did not cover.
+        self.assertGreaterEqual(self.sr.claim_ttl_secs(2, 2), 2 * 360)
+        self.assertGreater(self.sr.claim_ttl_secs(2, 2),
+                           self.sr.claim_ttl_secs(2, 0))
+        self.assertLessEqual(self.sr.claim_ttl_secs(20, 20),
+                             self.sr.MAX_CLAIM_TTL_SECS)
+
+    def test_recover_journal_reports_dead_claim_once(self):
+        now = int(time.time())
+        self.sr.journal_append([
+            {"ckey": "m1|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": 999999,
+             "message_id": "m1", "kind": "final", "text": "hi"},
+            {"ckey": "m2|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": 999999,
+             "message_id": "m2", "kind": "final", "text": "yo"},
+            {"ckey": "m2|final|text", "state": "sent", "at": now - 900},
+        ])
+        lost = self.sr.recover_journal(now)
+        self.assertEqual([r["message_id"] for r in lost], ["m1"])
+        lines = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["message_id"], "m1")
+        # Reported once, not on every later run.
+        self.assertEqual(self.sr.recover_journal(now + 60), [])
+
+    def test_recover_journal_ignores_live_claim(self):
+        now = int(time.time())
+        self.sr.journal_append([
+            {"ckey": "m3|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": os.getpid(),
+             "message_id": "m3", "kind": "final", "text": "still sending"},
+        ])
+        self.assertEqual(self.sr.recover_journal(now), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

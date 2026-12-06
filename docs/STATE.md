@@ -388,6 +388,25 @@ notifications are sent directly by the main agent via
   would leave nothing running for up to one watchdog tick. The lock now
   waits up to 95 s (one 70 s poll plus slack) for the old pid to drain.
 
+### Send durability follow-up 2026-12-06 18:2x CST
+
+- **Claim lifetime was shorter than the batch it covered.** `sending.json`
+  claims expired after a flat 240 s ("longer than any single send timeout"),
+  but `reply_and_linger.py` now allows `120 + 180 x n` seconds per batch.
+  A batch of two or more could outlive its own claim, and a later run that
+  met the same (message, kind) would no longer treat it as claimed. Claims
+  now carry `expires_ts` from `claim_ttl_secs(n)` (floor 240, ceiling 1800).
+- **Crash loss is now visible, not silent.** Claiming truncates
+  `replies.jsonl`, so a process killed mid-send (machine swaps ~every 2 h,
+  kills by PID) left the claimed lines nowhere. Every claim is appended to
+  `sending_lines.jsonl` (fsync) before the truncation, each send appends its
+  outcome, and `recover_journal()` copies claims whose pid is gone and whose
+  TTL passed into `unconfirmed_sends.jsonl` plus a stderr warning. They are
+  not re-sent on purpose: after a crash a finished send and an interrupted
+  one are indistinguishable, and a duplicate reply is worse than a logged
+  loss. **This is the remaining exactly-once gap; closing it needs a
+  server-side idempotency key, which iLink does not expose.**
+
 ### Unsolved
 
 - **`getUpdates` "Remote end closed connection without response"

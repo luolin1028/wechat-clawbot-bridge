@@ -11,6 +11,8 @@ replies.jsonl
 sending.json
 inbox.jsonl
 acked.json
+sending_lines.jsonl
+unconfirmed_sends.jsonl
 worker_times.jsonl
 serve.log
 send.log
