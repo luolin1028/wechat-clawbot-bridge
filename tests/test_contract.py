@@ -378,6 +378,7 @@ class ServeWritePathTests(unittest.TestCase):
         self.bridge = bridge
         self._saved = {n: getattr(bridge, n) for n in
                        ("CURSOR_FILE", "REPLIES_FILE", "STATE_LOCK",
+                        "SERVE_LOCK",
                         "SEND_LOG", "SEND_REPLIES")}
 
     def tearDown(self):
@@ -427,6 +428,32 @@ class ServeWritePathTests(unittest.TestCase):
         self.assertEqual(entry["kind"], "ack")
         self.assertEqual(entry["message_id"], "m1")
         self.assertIn("3", entry["text"])
+
+    def test_serve_lock_is_exclusive(self):
+        self.bridge.SERVE_LOCK = str(self.tmp / ".serve.lock")
+        first = self.bridge.acquire_serve_lock()
+        self.assertIsNotNone(first)
+        self.assertGreaterEqual(first, 0)
+        # A second process must not join: flock conflicts across opens.
+        self.assertIsNone(self.bridge.acquire_serve_lock())
+        os.close(first)
+        third = self.bridge.acquire_serve_lock()
+        self.assertIsNotNone(third)
+        os.close(third)
+
+    def test_stale_secs_fallbacks_match_config(self):
+        expected = json.loads((REPO / "bridge_config.json").read_text())["stale_secs"]
+        sys.path.insert(0, str(REPO))
+        import prepare_reply  # noqa: E402
+        self.assertEqual(prepare_reply.DEFAULT_STALE_SECS, expected)
+        hook = (REPO / "hooks" / "wechat-clawbot-inbox.sh").read_text()
+        self.assertIn("STALE_SECS=%d" % expected, hook)
+        self.assertIn(".stale_secs // %d" % expected, hook)
+
+    def test_heartbeat_runs_inside_message_loop(self):
+        src = (REPO / "bridge.py").read_text()
+        loop = src.split('for msg in resp.get("msgs") or []:', 1)[1]
+        self.assertIn("_beat_if_due(last_heartbeat, hb_secs)", loop[:2000])
 
     def test_trigger_sender_is_throttled(self):
         self.bridge.SEND_LOG = str(self.tmp / "send.log")
