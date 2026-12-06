@@ -364,5 +364,78 @@ class CompileTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, "%s: %s" % (name, proc.stderr))
 
 
+class ServeWritePathTests(unittest.TestCase):
+    """Coverage for what this branch adds to bridge.py itself.
+
+    The 22 contract tests below are byte-identical to main and exercise
+    zero of the new code, which is how the cursor regression got through.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402  (path set above)
+        self.bridge = bridge
+        self._saved = {n: getattr(bridge, n) for n in
+                       ("CURSOR_FILE", "REPLIES_FILE", "STATE_LOCK",
+                        "SEND_LOG", "SEND_REPLIES")}
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(self.bridge, name, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_with_retry_survives_oserror(self):
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise OSError("disk full")
+        self.assertTrue(self.bridge._with_retry("t", flaky, attempts=4,
+                                               base_delay=0))
+        self.assertEqual(calls["n"], 3)
+
+    def test_with_retry_gives_up_without_raising(self):
+        def always():
+            raise OSError("read-only file system")
+        self.assertFalse(self.bridge._with_retry("t", always, attempts=2,
+                                                 base_delay=0))
+
+    def test_commit_batch_advances_cursor(self):
+        self.bridge.CURSOR_FILE = str(self.tmp / "cursor.json")
+        cursor = self.bridge.commit_batch("old-buf", "new-buf", {"m1"})
+        self.assertEqual(cursor, "new-buf")
+        saved = json.loads(Path(self.bridge.CURSOR_FILE).read_text())
+        self.assertEqual(saved["get_updates_buf"], "new-buf")
+        self.assertEqual(saved["seen_ids"], ["m1"])
+
+    def test_commit_batch_keeps_cursor_when_server_sends_none(self):
+        self.bridge.CURSOR_FILE = str(self.tmp / "cursor.json")
+        cursor = self.bridge.commit_batch("old-buf", "", set())
+        self.assertEqual(cursor, "old-buf")
+        saved = json.loads(Path(self.bridge.CURSOR_FILE).read_text())
+        self.assertEqual(saved["get_updates_buf"], "old-buf")
+
+    def test_enqueue_ack_batches_one_line_with_count(self):
+        self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")
+        self.bridge.STATE_LOCK = str(self.tmp / ".state.lock")
+        self.assertTrue(self.bridge.enqueue_ack("m1", 3))
+        lines = Path(self.bridge.REPLIES_FILE).read_text().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["kind"], "ack")
+        self.assertEqual(entry["message_id"], "m1")
+        self.assertIn("3", entry["text"])
+
+    def test_trigger_sender_is_throttled(self):
+        self.bridge.SEND_LOG = str(self.tmp / "send.log")
+        self.bridge.SEND_REPLIES = str(self.tmp / "noop.py")
+        Path(self.bridge.SEND_REPLIES).write_text("")
+        self.bridge._last_ack_spawn = 0.0
+        self.assertTrue(self.bridge.trigger_sender())
+        self.assertFalse(self.bridge.trigger_sender())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
