@@ -22,8 +22,20 @@ the whole linger window and only got a cold wake afterwards (the
 The worker runs this ONCE per linger wait (one exec call) instead of
 inventing its own shell loop, so every worker watches the same signal
 the same way. Poll interval 2 s.
+
+Linger heartbeat (2026-12-06 speed fix): while waiting, this process
+writes linger_alive.json ({"pid", "started_ts", "last_touch_ts"}) and
+refreshes last_touch_ts every poll, so the inbox hook can tell a live
+lingering worker exists and hand new messages to it instead of waking
+a second worker. The file is deliberately NOT deleted on exit: between
+two waits the worker is briefly between exec calls with no live pid,
+so the hook judges liveness by last_touch_ts freshness only (within
+linger_heartbeat_secs, bridge_config.json, default 30 s). A stale file
+therefore delays a rescue wake by at most 30 s. reply_and_linger.py
+deletes the file when the worker ends lingering for good (--done).
 """
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -31,6 +43,34 @@ from pathlib import Path
 BRIDGE_DIR = Path(__file__).resolve().parent
 INBOX = BRIDGE_DIR / "inbox.jsonl"
 PROCESSED = BRIDGE_DIR / "processed.json"
+CONFIG = BRIDGE_DIR / "bridge_config.json"
+ALIVE = BRIDGE_DIR / "linger_alive.json"
+DEFAULT_HEARTBEAT_SECS = 30
+
+
+def load_heartbeat_secs():
+    try:
+        cfg = json.loads(CONFIG.read_text())
+        val = int(cfg.get("linger_heartbeat_secs", DEFAULT_HEARTBEAT_SECS))
+        return val if val > 0 else DEFAULT_HEARTBEAT_SECS
+    except Exception:
+        return DEFAULT_HEARTBEAT_SECS
+
+
+HEARTBEAT_SECS = load_heartbeat_secs()
+
+
+def write_alive(started_ts):
+    """Refresh linger_alive.json (atomic). Best effort, never raises."""
+    try:
+        tmp = str(ALIVE) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"pid": os.getpid(), "started_ts": started_ts,
+                       "last_touch_ts": int(time.time()),
+                       "writer": "linger_watch"}, f)
+        os.replace(tmp, str(ALIVE))
+    except OSError:
+        pass
 
 
 def load_processed():
@@ -77,18 +117,23 @@ def main():
     budget = float(sys.argv[1]) if len(sys.argv) > 1 else 300.0
     interval = float(sys.argv[2]) if len(sys.argv) > 2 else 2.0
     start = time.time()
+    started_ts = int(start)
+    write_alive(started_ts)
     while True:
         elapsed = time.time() - start
         fresh = unprocessed_ids()
         if fresh:
+            write_alive(started_ts)
             print(json.dumps({"found_new_unprocessed": fresh,
                               "elapsed_s": round(elapsed, 1)}))
             return 0
         if elapsed >= budget:
+            write_alive(started_ts)
             print(json.dumps({"found_new_unprocessed": [],
                               "elapsed_s": round(elapsed, 1)}))
             return 0
         time.sleep(min(interval, max(0.0, budget - elapsed)))
+        write_alive(started_ts)
 
 
 if __name__ == "__main__":
