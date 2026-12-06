@@ -48,7 +48,9 @@ processing_ids='[]'
 if [[ -f "$BRIDGE_DIR/processing.json" ]]; then
   now_proc="$(date +%s)"
   processing_ids="$(jq -c --argjson now "$now_proc" --argjson stale "$STALE_SECS" '
-    [ to_entries[] | select(.value > ($now - $stale)) | .key ]
+    [ to_entries[]
+      | select((.value | type) == "number" and .value > ($now - $stale))
+      | .key ]
   ' "$BRIDGE_DIR/processing.json" 2>/dev/null || echo '[]')"
 fi
 

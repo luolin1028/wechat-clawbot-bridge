@@ -27,7 +27,7 @@ STATE.md), so the inbox hook concluded the live worker had died and
 woke a rescue worker for a message this worker was already handling.
 
 The send timeout scales with the batch: send_replies.py is allowed up
-to 180 s per reply, so a fixed 300 s parent timeout could kill a
+to 360 s per media reply, so a fixed 300 s parent timeout could kill a
 two-message or media batch in flight. A killed send is the worst case
 in this file: the replies were already claimed and truncated out of
 replies.jsonl, so they are gone.
@@ -56,9 +56,10 @@ DEFAULT_BUDGET = 240
 MAX_BUDGET = 300
 DEFAULT_HEARTBEAT_SECS = 30
 
-# bridge.py send / send-image / send-file / send-video each allow 180 s.
+# Must not be tighter than send_replies.py's own per-line timeout:
+# 180 s for text, 360 s for media (two upload attempts can take ~310 s).
 SEND_TIMEOUT_BASE = 120
-SEND_TIMEOUT_PER_REPLY = 180
+SEND_TIMEOUT_PER_REPLY = 360
 SEND_TIMEOUT_CAP = 1800
 
 
@@ -75,7 +76,12 @@ def load_heartbeat_secs():
 def write_alive(started_ts):
     """Refresh linger_alive.json (atomic). Best effort, never raises."""
     try:
-        tmp = ALIVE + ".tmp"
+        # Per-process temp name: the heartbeat thread here and the
+        # linger_watch subprocess both refresh this file. A shared
+        # ".tmp" path lets one replace a file the other is still
+        # writing (different JSON lengths), leaving invalid JSON that
+        # the hook reads as a dead lingerer.
+        tmp = "%s.%d.tmp" % (ALIVE, os.getpid())
         with open(tmp, "w") as f:
             json.dump({"pid": os.getpid(), "started_ts": started_ts,
                        "last_touch_ts": int(time.time()),

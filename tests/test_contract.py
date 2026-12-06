@@ -351,6 +351,125 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+PER_CMD_STUB = r'''#!/usr/bin/env python3
+import os, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else "send"
+key = "RC_" + mode.replace("-", "_").upper()
+rc = int(os.environ.get(key, "0"))
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "calls.jsonl"), "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+sys.exit(rc)
+'''
+
+
+class ConfirmedDefectRegressionTests(unittest.TestCase):
+    """Regressions for defects confirmed during the read-only review."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bridge-defect-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name in SCRIPTS:
+            shutil.copy(REPO / name, self.tmp / name)
+        (self.tmp / "bridge.py").write_text(PER_CMD_STUB, encoding="utf-8")
+        os.chmod(self.tmp / "bridge.py", 0o755)
+
+    def run_py(self, script, *args, env=None, timeout=20):
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+        return subprocess.run(
+            [sys.executable, str(self.tmp / script), *args],
+            cwd=self.tmp, capture_output=True, text=True,
+            timeout=timeout, env=run_env)
+
+    def out_json(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def seed_message(self, mid="m1"):
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": mid, "from_user_id": "u1",
+            "context_token": "t" + mid, "text": "hi", "ts": int(time.time())})
+
+    def test_mixed_media_failure_does_not_close_message(self):
+        """Text delivered + image failed must not mark the message
+        processed; the image stays retryable and the task stays queued."""
+        self.seed_message("m1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "text": "hello"})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "image": "/tmp/x.png"})
+        data = self.out_json(self.run_py(
+            "send_replies.py",
+            env={"RC_SEND": "0", "RC_SEND_IMAGE": "2"}))
+        self.assertEqual(data["sent"], ["m1"])
+        self.assertEqual(data["failed"], ["m1"])
+        self.assertNotIn("m1", load(self.tmp / "processed.json", []))
+        self.assertTrue(any(e["message_id"] == "m1"
+                            for e in load(self.tmp / "to_reply.json")))
+        self.assertIn("m1", load(self.tmp / "processing.json", {}))
+        pending = (self.tmp / "replies.jsonl").read_text().strip()
+        self.assertIn('"image"', pending)  # failed line re-queued
+
+        # The retry sends only the image and then closes the message.
+        data2 = self.out_json(self.run_py(
+            "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
+        self.assertEqual(data2["sent"], ["m1"])
+        self.assertIn("m1", load(self.tmp / "processed.json"))
+        self.assertEqual(load(self.tmp / "to_reply.json"), [])
+
+    def test_corrupt_processed_refuses_instead_of_replaying(self):
+        """An empty/truncated processed.json must fail the prepare, not
+        re-queue every message in inbox.jsonl."""
+        self.seed_message("old")
+        (self.tmp / "processed.json").write_text("")
+        proc = self.run_py("prepare_reply.py")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((self.tmp / "to_reply.json").exists())
+
+    def test_owner_filter_fails_closed(self):
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        self.assertTrue(bridge._from_owner({"from_user_id": "u1"}, "u1"))
+        self.assertFalse(bridge._from_owner({"from_user_id": "u2"}, "u1"))
+        self.assertFalse(bridge._from_owner({}, "u1"))
+        self.assertFalse(bridge._from_owner({"from_user_id": "u1"}, ""))
+
+    def test_image_filename_is_sanitized(self):
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        old_images = bridge.IMAGES_DIR
+        old_download = bridge._download_media
+        try:
+            bridge.IMAGES_DIR = str(self.tmp / "images")
+            bridge._download_media = (
+                lambda media, label: b"\xff\xd8\xff" + b"0" * 16)
+            path = bridge._receive_image_item(
+                {"image_item": {"media": {}}}, "../../escape", 0)
+        finally:
+            bridge.IMAGES_DIR = old_images
+            bridge._download_media = old_download
+        base = os.path.abspath(str(self.tmp / "images")) + os.sep
+        self.assertTrue(os.path.abspath(path).startswith(base), path)
+        self.assertFalse((self.tmp / "escape_0.jpg").exists())
+
+    def test_claim_ttl_covers_media_timeout(self):
+        sys.path.insert(0, str(REPO))
+        import send_replies  # noqa: E402
+        self.assertGreater(send_replies.SEND_TIMEOUT_MEDIA,
+                           send_replies.SEND_TIMEOUT_TEXT)
+        self.assertGreater(send_replies.CLAIM_TTL_SECS,
+                           send_replies.SEND_TIMEOUT_MEDIA)
+
+    def test_linger_alive_tmp_is_per_process(self):
+        for name in ("reply_and_linger.py", "linger_watch.py"):
+            src = (REPO / name).read_text()
+            self.assertIn("os.getpid()", src, name)
+            self.assertIn(".tmp\" % (ALIVE", src, name)
+
+
 class CompileTest(unittest.TestCase):
     def test_all_scripts_compile(self):
         files = [
@@ -469,13 +588,16 @@ class ServeWritePathTests(unittest.TestCase):
         loop = src.split('for msg in resp.get("msgs") or []:', 1)[1]
         self.assertIn("_beat_if_due(last_heartbeat, hb_secs)", loop[:2000])
 
-    def test_trigger_sender_is_throttled(self):
+    def test_trigger_sender_fires_for_every_enqueue(self):
+        # Regression: the old 1 s throttle swallowed the trigger for a
+        # second ack batch arriving within a second, leaving that ack in
+        # replies.jsonl until some later sender run. enqueue_ack is per
+        # batch, so every enqueue must get a sender.
         self.bridge.SEND_LOG = str(self.tmp / "send.log")
         self.bridge.SEND_REPLIES = str(self.tmp / "noop.py")
-        Path(self.bridge.SEND_REPLIES).write_text("")
-        self.bridge._last_ack_spawn = 0.0
+        Path(self.bridge.SEND_REPLIES).write_text("import time; time.sleep(0.2)")
         self.assertTrue(self.bridge.trigger_sender())
-        self.assertFalse(self.bridge.trigger_sender())
+        self.assertTrue(self.bridge.trigger_sender())
 
 
 SLOW_STUB = r'''#!/usr/bin/env python3

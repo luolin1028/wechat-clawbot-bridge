@@ -63,7 +63,10 @@ HEARTBEAT_SECS = load_heartbeat_secs()
 def write_alive(started_ts):
     """Refresh linger_alive.json (atomic). Best effort, never raises."""
     try:
-        tmp = str(ALIVE) + ".tmp"
+        # Per-process temp name: reply_and_linger.py's heartbeat thread
+        # writes the same file concurrently. A shared ".tmp" path can be
+        # replaced mid-write and leave invalid JSON (reads as dead).
+        tmp = "%s.%d.tmp" % (ALIVE, os.getpid())
         with open(tmp, "w") as f:
             json.dump({"pid": os.getpid(), "started_ts": started_ts,
                        "last_touch_ts": int(time.time()),

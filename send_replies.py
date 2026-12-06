@@ -16,7 +16,8 @@ send-video (no lock held during network calls).
 The claim key is (message_id, kind, media_cmd): an ack, a status update
 and the final reply for the same message are independent, while two
 runs racing the same (message, kind) cannot both deliver it. Claims go
-stale after 240 s so a crashed run never blocks a retry forever. "ack"
+stale after 420 s (longer than the 360 s media send timeout) so a crashed
+run never blocks a retry forever. "ack"
 is additionally deduped across runs and restarts via acked.json, so
 the user is never sent the same confirmation twice.
 
@@ -51,7 +52,15 @@ TO_REPLY = os.path.join(BRIDGE_DIR, "to_reply.json")
 LOCK = os.path.join(BRIDGE_DIR, ".state.lock")
 SENDING = os.path.join(BRIDGE_DIR, "sending.json")
 ACKED = os.path.join(BRIDGE_DIR, "acked.json")
-CLAIM_TTL_SECS = 240  # longer than any single send timeout (180 s)
+# Per-send subprocess timeouts. Media is much slower than text: bridge.py
+# send-image/send-file/send-video can do two getuploadurl (20 s) + two CDN
+# uploads (120 s) + sendmessage (30 s), ~310 s worst case, so the old shared
+# 180 s timeout could kill a legitimate upload mid-flight. The claim TTL must
+# stay above the longest timeout, or a second run can steal the claim of a
+# slow but live sender.
+SEND_TIMEOUT_TEXT = 180
+SEND_TIMEOUT_MEDIA = 360
+CLAIM_TTL_SECS = 420
 
 # Non-terminal kinds: sending them must never close the message.
 KIND_RANK = {"ack": 0, "status": 1, "final": 2}
@@ -233,8 +242,11 @@ def main():
             cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), "send",
                    "--to", to, "--context", token, "--text", r["text"]]
         try:
+            timeout = (SEND_TIMEOUT_MEDIA if r.get("media_cmd")
+                       else SEND_TIMEOUT_TEXT)
             proc = subprocess.run(
-                cmd, cwd=BRIDGE_DIR, capture_output=True, text=True, timeout=180)
+                cmd, cwd=BRIDGE_DIR, capture_output=True, text=True,
+                timeout=timeout)
             rc = proc.returncode
         except (subprocess.SubprocessError, OSError):
             rc = -1
@@ -244,7 +256,11 @@ def main():
             elif rc == 3:
                 unknown.append(mid)
             else:
+                # Definitely not sent: re-queue the composed line so the
+                # next run retries this exact text/media instead of losing
+                # it with the claim that was truncated out of replies.jsonl.
                 failed.append(mid)
+                requeue.append(r)
         else:
             if rc in (0, 3):
                 ack_sent.append(mid)
@@ -268,15 +284,26 @@ def main():
         if not isinstance(processing, dict):
             processing = {}
         processing = {str(k): v for k, v in processing.items()}
-        for mid in sent + unknown:
+        # A message is only closed when *every* terminal line for it was
+        # delivered. If its text went out but its image did not (or vice
+        # versa), marking it processed would drop the failed part forever,
+        # because every later run skips a message id in processed.json.
+        failed_set = set(failed)
+        delivered_any = set(sent + unknown)  # at least one terminal line out
+        closed = delivered_any - failed_set  # every terminal line out
+        for mid in closed:
             if mid not in processed_set:
                 processed.append(mid)
                 processed_set.add(mid)
             processing.pop(mid, None)
-        for mid in failed:
-            # Failed sends stay unprocessed; drop the in-progress mark so
-            # the next wake retries them.
-            processing.pop(mid, None)
+        for mid in failed_set:
+            # Pure failure: drop the in-progress mark so the next wake
+            # retries it. Mixed failure (part of the reply already went
+            # out): keep the mark so the owner (or a rescue after the stale
+            # window) retries only the failed line via replies.jsonl
+            # instead of recomposing the part the user already received.
+            if mid not in delivered_any:
+                processing.pop(mid, None)
         # Release this run's sending claims (sent/unknown/failed alike:
         # a failed send must be claimable again by the next run).
         sending = load_json(SENDING, {})

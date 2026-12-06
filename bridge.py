@@ -309,7 +309,6 @@ def _append_locked(path, line):
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
-_last_ack_spawn = 0.0
 def enqueue_ack(mid, count=1):
     """Queue one "received" ack for a whole batch.
     The ack used to be written by the inbox hook, whose floor is one 5 s
@@ -326,13 +325,13 @@ def enqueue_ack(mid, count=1):
                        attempts=2)
 def trigger_sender():
     """Fire-and-forget send_replies.py so the ack leaves now, not next tick.
-    Throttled: a burst of messages must not fork one sender per message.
+
+    No throttle: enqueue_ack is called once per poll batch, not once per
+    message, so the old 1 s window only served to drop the trigger for a
+    second batch arriving within a second. The ack then sat in
+    replies.jsonl until some later sender run. Concurrent senders are safe:
+    they claim under .state.lock and de-duplicate.
     """
-    global _last_ack_spawn
-    now = time.time()
-    if now - _last_ack_spawn < 1.0:
-        return False
-    _last_ack_spawn = now
     try:
         with open(SEND_LOG, "a", encoding="utf-8") as out:
             subprocess.Popen([sys.executable, SEND_REPLIES], cwd=BASE_DIR,
@@ -516,6 +515,17 @@ def extract_text(msg):
     return "".join(parts)
 
 
+def _from_owner(msg, owner):
+    """True only for a message from the bound user.
+
+    Fail closed: with an empty owner every sender would pass, and a message
+    whose from_user_id is missing used to pass too (the old check required
+    a non-empty from_user_id before comparing). Neither is the bound user,
+    so neither may be answered.
+    """
+    return bool(owner) and msg.get("from_user_id") == owner
+
+
 def cmd_serve(args):
     auth = load_auth()
     if not auth:
@@ -525,6 +535,13 @@ def cmd_serve(args):
     base = auth.get("baseurl") or DEFAULT_BASE
     token = auth["bot_token"]
     owner = auth.get("ilink_user_id") or ""
+    if not owner:
+        # Without ilink_user_id there is no whitelist we can enforce, and
+        # answering every sender is worse than refusing to serve.
+        log("auth.json has no ilink_user_id; refusing to serve "
+            "(only the bound user may be answered)")
+        log("exiting; code=1")
+        return 1
     state = load_json(CURSOR_FILE, {})
     cursor = state.get("get_updates_buf", "")
     seen = set(state.get("seen_ids", []))
@@ -605,7 +622,7 @@ def cmd_serve(args):
                 seen.add(mid)
                 if len(seen) > 2000:
                     seen = set(list(seen)[-1000:])
-                if owner and msg.get("from_user_id") and msg.get("from_user_id") != owner:
+                if not _from_owner(msg, owner):
                     log("ignoring message from non-owner sender")
                     continue
                 text = extract_text(msg)
@@ -897,7 +914,13 @@ def _receive_image_item(item, message_id, index):
     plain = _download_media(media, label)
     ext = _guess_image_ext(plain)
     os.makedirs(IMAGES_DIR, exist_ok=True)
-    path = os.path.join(IMAGES_DIR, "%s_%d%s" % (message_id, index, ext))
+    # message_id comes from the server: a value like "../../x" must not be
+    # able to write outside images/. Keep a readable name, drop separators
+    # and any leading dots.
+    safe_mid = str(message_id).replace("/", "_").replace("\\", "_").lstrip(".")
+    if not safe_mid:
+        safe_mid = "msg"
+    path = os.path.join(IMAGES_DIR, "%s_%d%s" % (safe_mid, index, ext))
     with open(path, "wb") as f:
         f.write(plain)
     os.chmod(path, 0o600)
