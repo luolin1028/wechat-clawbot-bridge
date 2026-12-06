@@ -522,6 +522,10 @@ def cmd_serve(args):
     log("serving; owner=%s pid=%d" % (owner, os.getpid()))
     hb_secs = _cfg_int("serve_heartbeat_secs", DEFAULT_HEARTBEAT_SECS)
     ack_immediate = _cfg_bool("ack_immediate", True)
+    # Backoff for "client-side write failed, retry this batch". Separate from
+    # the poll backoff: a full disk must not turn into a hot loop of
+    # getUpdates calls that re-deliver the same batch dozens of times a second.
+    write_retry_delay = 2
     # Per-run counters; a non-zero error line is the evidence that was
     # missing when serve exited (README: 死因未定, FATAL 0).
     stats = {"errors": 0}
@@ -638,8 +642,12 @@ def cmd_serve(args):
         if fresh:
             log("queued %d new message(s)" % fresh)
         if not advance_cursor:
-            log("not advancing cursor: batch is not fully in inbox.jsonl")
+            log("not advancing cursor: batch is not fully in inbox.jsonl;"
+                " retrying in %ss" % write_retry_delay)
+            time.sleep(write_retry_delay)
+            write_retry_delay = min(write_retry_delay * 2, 60)
             continue
+        write_retry_delay = 2
         cursor = commit_batch(cursor, new_cursor, seen)
         if ack_immediate and ack_count:
             if enqueue_ack(ack_mid, ack_count):

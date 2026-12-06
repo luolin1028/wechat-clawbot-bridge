@@ -92,12 +92,16 @@ if [[ -f "$ALIVE_FILE" ]]; then
     linger_alive=1
   fi
 fi
+# Only hand off when the task really landed in to_reply.json: the lingering
+# worker reads that file, it does not read the inbox. If prepare_reply.py
+# fails, staying silent would leave the message visible to nobody, so fall
+# through to the wake path instead.
 if [[ "$linger_alive" == "1" ]]; then
-  if ! python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
-    log "prepare_reply failed (linger handoff)" '{}'
+  if python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
+    log "linger handoff: worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
+    silent "linger worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
   fi
-  log "linger handoff: worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
-  silent "linger worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
+  log "prepare_reply failed (linger handoff); falling through to wake" '{}'
 fi
 
 # A stale id means the worker died: wake the rescue worker right away
