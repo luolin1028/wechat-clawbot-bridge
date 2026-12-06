@@ -63,6 +63,40 @@ if [[ "$count" == "0" ]]; then
   silent "no new wechat messages" '{"count":0}'
 fi
 
+# Linger handoff (2026-12-06 speed fix): if a worker is already lingering
+# (fresh heartbeat in linger_alive.json), hand these messages to it
+# instead of waking a second worker. The lingering worker picks them up
+# through linger_watch.py, which sees inbox minus processed and ignores
+# processing.json; prepare_reply.py below puts the messages into
+# to_reply.json for it. Liveness is judged by last_touch_ts freshness
+# only (within linger_heartbeat_secs): between two waits the worker is
+# briefly between exec calls with no live pid, so requiring a live pid
+# would miss exactly the handoff window. A stale file delays a rescue
+# wake by at most linger_heartbeat_secs.
+ALIVE_FILE="$BRIDGE_DIR/linger_alive.json"
+HB_SECS=30
+if [[ -f "$BRIDGE_DIR/bridge_config.json" ]]; then
+  cfg_hb="$(jq -r '.linger_heartbeat_secs // 30' "$BRIDGE_DIR/bridge_config.json" 2>/dev/null || echo 30)"
+  if [[ "$cfg_hb" =~ ^[0-9]+$ ]] && (( cfg_hb > 0 )); then
+    HB_SECS="$cfg_hb"
+  fi
+fi
+linger_alive=0
+if [[ -f "$ALIVE_FILE" ]]; then
+  last_touch="$(jq -r '.last_touch_ts // 0' "$ALIVE_FILE" 2>/dev/null || echo 0)"
+  now_hb="$(date +%s)"
+  if [[ "$last_touch" =~ ^[0-9]+$ ]] && (( now_hb - last_touch < HB_SECS )); then
+    linger_alive=1
+  fi
+fi
+if [[ "$linger_alive" == "1" ]]; then
+  if ! python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
+    log "prepare_reply failed (linger handoff)" '{}'
+  fi
+  log "linger handoff: worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
+  silent "linger worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
+fi
+
 # A stale id means the worker died: wake the rescue worker right away
 # instead of waiting out the old 600 s throttle (which blocked rescue for
 # up to 10 minutes; the 120 s/600 s contradiction noted in README).
