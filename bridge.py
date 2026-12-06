@@ -149,6 +149,9 @@ SEND_LOG = os.path.join(BASE_DIR, "send.log")
 SEND_REPLIES = os.path.join(BASE_DIR, "send_replies.py")
 STATE_LOCK = os.path.join(BASE_DIR, ".state.lock")
 SERVE_LOCK = os.path.join(BASE_DIR, ".serve.lock")
+# Longer than one 70 s long poll plus slack: a SIGTERM-ed serve only
+# releases the lock when its current poll returns.
+SERVE_LOCK_WAIT_SECS = 95
 ACK_TEXT = "已收到指令，正在唤醒 Muse。"
 def _cfg_bool(key, default=True):
     """Read a boolean from bridge_config.json, falling back quietly."""
@@ -213,25 +216,44 @@ def append_inbox_entry(entry):
 def save_cursor(state):
     """Persist the getUpdates cursor without letting a bad disk kill serve."""
     return _with_retry("cursor save", lambda: save_json(CURSOR_FILE, state))
-def acquire_serve_lock():
-    """Take an exclusive lock for the whole serve run; None if taken.
+def acquire_serve_lock(wait_secs=None):
+    """Take an exclusive lock for the whole serve run; None if still taken.
+
     Two serve processes share one bot token, so both long-poll the same
-    update buffer: messages get pulled twice, cursor.json flip-flops, and
-    the duplicate delivery looks exactly like the unexplained serve deaths
-    in bridge.log. Supervision now restarts serve by killing a PID and
-    launching a new one (machine swaps included), which makes an overlap
-    easy, so the second process must exit instead of joining in.
+    update buffer: messages get pulled twice and cursor.json flip-flops
+    (docs/STATE.md already ruled out multi-path long-poll for exactly the
+    cursor ordering). Supervision restarts serve by killing a PID and
+    launching a new one, which makes an overlap easy.
+
+    The wait matters, and the state log is why: SIGTERM only sets a flag,
+    so the old serve holds its lock until the current long poll (up to
+    70 s) returns, and docs/STATE.md records that a restart therefore
+    "briefly runs two serves". A non-blocking check here would make the
+    replacement exit while the old process is still draining, leaving no
+    serve at all until the next watchdog tick (up to 120 s). So the new
+    process waits up to SERVE_LOCK_WAIT_SECS for the old one to let go.
     """
+    wait_secs = SERVE_LOCK_WAIT_SECS if wait_secs is None else wait_secs
     try:
         fd = os.open(SERVE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as e:
         log("serve lock unavailable (%s); continuing without it" % e)
         return -1
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
+    deadline = time.time() + max(0.0, wait_secs)
+    waited = False
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() >= deadline:
+                os.close(fd)
+                return None
+            if not waited:
+                waited = True
+                log("another serve holds the lock; waiting up to %ds for it "
+                    "to drain" % wait_secs)
+            time.sleep(2.0)
     try:
         os.ftruncate(fd, 0)
         os.write(fd, ("%d\n" % os.getpid()).encode("utf-8"))

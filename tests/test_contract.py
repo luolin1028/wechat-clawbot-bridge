@@ -435,11 +435,24 @@ class ServeWritePathTests(unittest.TestCase):
         self.assertIsNotNone(first)
         self.assertGreaterEqual(first, 0)
         # A second process must not join: flock conflicts across opens.
-        self.assertIsNone(self.bridge.acquire_serve_lock())
+        self.assertIsNone(self.bridge.acquire_serve_lock(wait_secs=0))
         os.close(first)
         third = self.bridge.acquire_serve_lock()
         self.assertIsNotNone(third)
         os.close(third)
+
+    def test_serve_lock_waits_for_draining_serve(self):
+        # SIGTERM only sets a flag: the old serve keeps the lock until its
+        # 70 s long poll returns (docs/STATE.md: a restart briefly runs two
+        # serves). The replacement must wait for that, not exit and leave
+        # nothing running until the next watchdog tick.
+        self.bridge.SERVE_LOCK = str(self.tmp / ".serve.lock")
+        first = self.bridge.acquire_serve_lock()
+        self.assertIsNotNone(first)
+        started = time.time()
+        self.assertIsNone(self.bridge.acquire_serve_lock(wait_secs=0.1))
+        self.assertGreaterEqual(time.time() - started, 0.1)
+        os.close(first)
 
     def test_stale_secs_fallbacks_match_config(self):
         expected = json.loads((REPO / "bridge_config.json").read_text())["stale_secs"]

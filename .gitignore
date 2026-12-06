@@ -16,6 +16,7 @@ serve.log
 send.log
 bridge.log
 .state.lock
+.serve.lock
 
 # Backups + local test artifacts
 *.bak-*
