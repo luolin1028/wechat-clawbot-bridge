@@ -432,6 +432,56 @@ def release_media_retry_entries(entries):
         os.close(lock_fd)
 
 
+def _queue_key(entry):
+    return (str(entry.get("message_id")), entry.get("kind"),
+            entry.get("media_cmd"))
+
+
+def save_media_retry_merged(kept, settled):
+    """Rewrite the retry queue under .state.lock, merging concurrent adds.
+
+    The queue is read-modify-write from two places: queue_media_retry (under
+    the state lock, from the bookkeeping path) and the drain (which runs
+    before any lock and spends up to SEND_TIMEOUT_MEDIA seconds sending). A
+    plain rewrite at the end of the drain dropped whatever another process
+    queued in the meantime — a silent loss of exactly the line this queue
+    exists to protect. Merge by claim key: keep everything now on disk that
+    this run did not settle, and apply this run's attempt counters.
+    """
+    settled = set(settled)
+    lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        merged = {}
+        for e in load_media_retry():
+            if isinstance(e, dict) and e.get("message_id"):
+                merged[_queue_key(e)] = e
+        for e in kept:
+            if isinstance(e, dict) and e.get("message_id"):
+                merged[_queue_key(e)] = e
+        for key in settled:
+            merged.pop(key, None)
+        atomic_write(MEDIA_RETRY, list(merged.values()))
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def split_retry_rows(rows, mixed):
+    """Split failed terminal rows into (park, keep) for a mixed failure.
+
+    Parked rows go to the media retry queue (resend that exact line, never
+    re-compose). Everything else stays in replies.jsonl, as the ack/status
+    docstring promises: such a row is dropped by the next run because the
+    message is already in processed.json, and dropping it here would skip
+    that record entirely.
+    """
+    park, keep = [], []
+    for r in rows:
+        (park if retry_parkable(r, mixed) else keep).append(r)
+    return park, keep
+
+
 def drain_media_retry(lookup, send=None, claim=False):
     """Retry parked lines; give up visibly after MEDIA_RETRY_MAX_ATTEMPTS.
 
@@ -447,6 +497,7 @@ def drain_media_retry(lookup, send=None, claim=False):
     if claim:
         entries, busy = claim_media_retry_entries(entries)
     sent_ids, kept, dropped = [], [], []
+    settled = []
     # Lines another live run is retrying stay queued without counting an
     # attempt: nothing was tried, and counting would burn the 3-attempt
     # budget on a race.
@@ -463,6 +514,7 @@ def drain_media_retry(lookup, send=None, claim=False):
             e["attempts"] = int(e.get("attempts") or 0) + 1
             if e["attempts"] >= MEDIA_RETRY_MAX_ATTEMPTS:
                 dropped.append(e)
+                settled.append(_queue_key(e))
             else:
                 kept.append(e)
             continue
@@ -471,15 +523,17 @@ def drain_media_retry(lookup, send=None, claim=False):
                          "state": {0: "sent", 3: "unknown"}.get(rc, "failed")}])
         if rc in (0, 3):
             sent_ids.append(mid)
+            settled.append(_queue_key(e))
             continue
         e["attempts"] = int(e.get("attempts") or 0) + 1
         e["last_rc"] = rc
         e["last_ts"] = int(time.time())
         if e["attempts"] >= MEDIA_RETRY_MAX_ATTEMPTS:
             dropped.append(e)
+            settled.append(_queue_key(e))
         else:
             kept.append(e)
-    atomic_write(MEDIA_RETRY, kept)
+    save_media_retry_merged(kept, settled)
     if claim and entries:
         release_media_retry_entries(entries)
     if dropped:
@@ -772,8 +826,7 @@ def main():
         # A mixed failure must not go back into replies.jsonl (that means
         # "still needs an answer" and would re-compose the delivered part);
         # it goes to the retry queue only.
-        retry_rows = [r for r in requeue if retry_parkable(r, mixed)]
-        requeue = [r for r in requeue if r["message_id"] not in mixed]
+        retry_rows, requeue = split_retry_rows(requeue, mixed)
         if retry_rows:
             queue_media_retry(retry_rows)
         # Re-queue ack/status lines that definitely did not go out.

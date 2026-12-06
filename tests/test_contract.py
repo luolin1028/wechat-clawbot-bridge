@@ -904,6 +904,29 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertIn("recent", keys)
         self.assertEqual(keys.count("lost"), 1)
 
+    def test_media_queue_keeps_rows_queued_during_drain(self):
+        # The drain sends without the state lock (a media send can take
+        # 360 s), so the bookkeeping path can queue a new line meanwhile.
+        # Rewriting the file from the drain's own snapshot used to drop it.
+        self.sr.queue_media_retry(self._parked("m5"), rc=2)
+
+        def send(r, c):
+            self.sr.queue_media_retry(self._parked("m4"), rc=2)
+            return 0
+
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m5": ("u1", "t5")}, send=send)
+        self.assertEqual(sent, ["m5"])
+        remaining = {e["message_id"] for e in self.sr.load_media_retry()}
+        self.assertEqual(remaining, {"m4"})
+
+    def test_split_retry_rows_keeps_non_terminal_in_replies(self):
+        rows = [{"message_id": "m1", "kind": "ack", "text": "got it"},
+                {"message_id": "m1", "kind": "final", "image": "/x.png"}]
+        park, keep = self.sr.split_retry_rows(rows, {"m1"})
+        self.assertEqual([r["kind"] for r in park], ["final"])
+        self.assertEqual([r["kind"] for r in keep], ["ack"])
+
     def test_schedule_media_retry_has_one_hop_guard(self):
         self.sr.queue_media_retry(self._parked("m6"), rc=2)
         saved = os.environ.get("SEND_RETRY_SCHEDULED")
