@@ -20,16 +20,19 @@ fi
 
 # Messages a worker is already composing a reply for. Fresh entries
 # count as handled so the hook does not wake a second worker for the
-# same message; stale entries mean the worker died. Stale is 240 s
+# same message; stale entries mean the worker died. Stale is 120 s
 # (bridge_config.json stale_secs, the same number prepare_reply.py
-# reads): a live worker answers a text message within ~60 s and the
-# slowest legitimate round seen was 95 s, so 4 minutes untouched means
-# the worker is dead or cut off. A second worker
-# composing the same message costs only tokens — send_replies.py
-# dedupes by message id, so it can never double-send. (2026-12-01
-# 14:47: a linger worker marked a message in-progress at 14:47:52
-# and then never replied; with a 300 s window the hook stayed silent
-# and the message sat unanswered for 5 minutes.)
+# reads). A live worker refreshes its own in-progress mark every
+# worker_touch_secs (60 s), so 120 s untouched means it stopped
+# touching and is dead or cut off — even a slow legitimate round
+# (148 s started-to-sent seen 2026-12-06) keeps touching while alive,
+# so it is not mistaken for dead. A second worker composing the same
+# message costs only tokens — send_replies.py dedupes by message id,
+# so it can never double-send. (2026-12-01 14:47: a linger worker
+# marked a message in-progress at 14:47:52 and then never replied;
+# with a 300 s window the hook stayed silent and the message sat
+# unanswered for 5 minutes. 2026-12-06: 240 s was still too long — a
+# dead linger worker hid a message for 7 minutes before rescue.)
 # One shared number for every component (bridge_config.json): the worker
 # refreshes its own in-progress mark every worker_touch_secs, so the window
 # only has to outlast that plus the longest single blocking tool call.
@@ -119,6 +122,17 @@ fi
 # (enqueue_ack), so the script's "added" list is not consumed here.
 if ! python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
   log "prepare_reply failed" '{}'
+fi
+
+# Do not wake on an empty task list. prepare_reply.py can leave
+# to_reply.json empty when a lingering worker already processed the
+# message between the unprocessed check above and now; waking then
+# spawns a worker with nothing to do and wastes a generation slot
+# (an empty started event was seen 2026-12-06 15:09:50). If prepare
+# failed, the next poll retries it, so staying silent here is safe.
+to_reply_count="$(jq -r 'length' "$BRIDGE_DIR/to_reply.json" 2>/dev/null || echo 0)"
+if [[ ! "$to_reply_count" =~ ^[0-9]+$ ]] || (( to_reply_count == 0 )); then
+  silent "to_reply.json empty, nothing to wake for" '{"count":0}'
 fi
 
 # Typing indicator DISABLED 2026-12-01 14:54 per user request: the user
