@@ -16,7 +16,9 @@ Speaks Tencent's official openclaw-weixin (iLink) protocol directly:
   - status: show login state and queue counts.
 
 Design notes (see STATE.md):
-  - Text messages only in v1. Only the bound user (ilink_user_id)
+  - Text messages in v1; inbound images received since 2026-12-03
+    (downloaded + AES-decrypted to images/, inbox entry carries
+    image_paths). Only the bound user (ilink_user_id)
     is treated as a valid sender; anything else is logged and ignored.
   - The bot token is never printed or logged. Auth lives in auth.json.
   - getUpdates ret -14 means a one-hour account session pause: sleep 3600s.
@@ -48,6 +50,10 @@ LOG_FILE = os.path.join(BASE_DIR, "bridge.log")
 
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 MEDIA_MAX_BYTES = 100 * 1024 * 1024  # upstream cap: whole file is AES-encrypted + uploaded in one POST
+IMAGES_DIR = os.path.join(BASE_DIR, "images")  # inbound images, decrypted
+MEDIA_DOWNLOAD_TIMEOUT = 30  # one attempt, no retry: a slow/failed image
+# must not stall the poll loop; the user can resend and the message
+# itself is still queued even when its image download fails.
 
 DEFAULT_BASE = "https://ilinkai.weixin.qq.com"
 CHANNEL_VERSION = "2.4.8"
@@ -367,13 +373,27 @@ def cmd_serve(args):
             seen.add(mid)
             if len(seen) > 2000:
                 seen = set(list(seen)[-1000:])
-            if msg.get("message_type") != 1:
-                continue
-            text = extract_text(msg)
-            if not text.strip():
-                continue
             if owner and msg.get("from_user_id") and msg.get("from_user_id") != owner:
                 log("ignoring message from non-owner sender")
+                continue
+            text = extract_text(msg)
+            # Inbound images (item type 2): download + decrypt each
+            # one and save it under images/ (added 2026-12-03; before
+            # this, any message_type != 1 was silently skipped, so
+            # user-sent images never reached the inbox). A failed
+            # download is logged only — the message itself is still
+            # queued, without the image. Other media (voice/file/
+            # video) is still skipped, with a log line.
+            image_paths = []
+            for _idx, _item in enumerate(msg.get("item_list") or []):
+                if _item.get("type") == 2 and _item.get("image_item"):
+                    try:
+                        image_paths.append(_receive_image_item(_item, mid, _idx))
+                    except Exception as e:
+                        log("image download failed for %s: %s" % (mid, e))
+            if not text.strip() and not image_paths:
+                if any((_it.get("type") in (3, 4, 5)) for _it in (msg.get("item_list") or [])):
+                    log("ignoring non-image media message %s (voice/file/video not received yet)" % mid)
                 continue
             entry = {
                 "message_id": mid,
@@ -381,9 +401,11 @@ def cmd_serve(args):
                 "to_user_id": msg.get("to_user_id", ""),
                 "session_id": msg.get("session_id", ""),
                 "context_token": msg.get("context_token", ""),
-                "text": text,
+                "text": text if text.strip() else ("[图片]" if image_paths else ""),
                 "ts": int(time.time()),
             }
+            if image_paths:
+                entry["image_paths"] = image_paths
             with open(INBOX_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             fresh += 1
@@ -477,6 +499,142 @@ def _aes_ecb_encrypt(data, key):
     if proc.returncode != 0:
         raise RuntimeError("openssl AES encrypt failed: %s" % proc.stderr[:200].decode("utf-8", "replace"))
     return proc.stdout
+
+
+def _parse_aes_key(aes_key_b64):
+    """Parse a CDNMedia.aes_key into a raw 16-byte AES key.
+
+    Two encodings are seen in the wild (upstream openclaw-weixin
+    pic-decrypt.ts parseAesKey; Go SDK ParseAESKey agrees):
+      - base64(raw 16 bytes) -> images;
+      - base64(32 ASCII hex chars) -> file / voice / video: decode
+        the base64, then parse the hex to recover the 16-byte key.
+    """
+    try:
+        decoded = base64.b64decode(aes_key_b64, validate=True)
+    except Exception as e:
+        raise RuntimeError("aes_key is not valid base64: %s" % e)
+    if len(decoded) == 16:
+        return decoded
+    if len(decoded) == 32:
+        try:
+            text = decoded.decode("ascii")
+        except UnicodeDecodeError:
+            text = ""
+        if len(text) == 32 and all(c in "0123456789abcdefABCDEF" for c in text):
+            return bytes.fromhex(text)
+    raise RuntimeError("aes_key decoded to %d bytes, expected 16 raw or 32 hex chars" % len(decoded))
+
+
+def _aes_ecb_decrypt(data, key):
+    """AES-128-ECB decrypt via openssl, then strip PKCS#7 padding.
+
+    openssl -nopad leaves the padding in place, so it is removed
+    here and validated (bad padding means a wrong key or a download
+    that is not the ciphertext we asked for).
+    """
+    if len(data) == 0 or len(data) % 16 != 0:
+        raise RuntimeError("ciphertext length %d is not a multiple of 16" % len(data))
+    proc = subprocess.run(
+        ["openssl", "enc", "-d", "-aes-128-ecb", "-K", key.hex(), "-nopad"],
+        input=data, capture_output=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError("openssl AES decrypt failed: %s" % proc.stderr[:200].decode("utf-8", "replace"))
+    plain = proc.stdout
+    if not plain:
+        raise RuntimeError("decrypt produced empty output")
+    pad_len = plain[-1]
+    if pad_len < 1 or pad_len > 16 or plain[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise RuntimeError("bad PKCS#7 padding (last byte %d)" % pad_len)
+    return plain[:-pad_len]
+
+
+def _cdn_download_url(media):
+    """Download URL for a CDNMedia reference.
+
+    Prefer a server-provided full_url when present; otherwise build
+    {CDN_BASE_URL}/download?encrypted_query_param=... (upstream
+    openclaw-weixin cdn-url.ts buildCdnDownloadUrl; Go SDK
+    BuildCDNDownloadURL agrees). No filekey on download.
+    """
+    full_url = (media or {}).get("full_url") or ""
+    if full_url:
+        return full_url
+    param = (media or {}).get("encrypt_query_param") or ""
+    if not param:
+        raise RuntimeError("media has no encrypt_query_param or full_url")
+    return "%s/download?encrypted_query_param=%s" % (
+        CDN_BASE_URL, urllib.parse.quote(param, safe=""))
+
+
+def _download_media(media, label):
+    """Download one CDN media reference and AES-decrypt it.
+
+    Returns plaintext bytes. When the reference carries no aes key
+    (upstream downloads it plain in that case), returns the raw bytes.
+    Raises on any failure; the caller logs and continues.
+    """
+    url = _cdn_download_url(media)
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=MEDIA_DOWNLOAD_TIMEOUT) as resp:
+            if resp.status != 200:
+                raise RuntimeError("CDN download HTTP %s" % resp.status)
+            ciphertext = resp.read(MEDIA_MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("CDN download HTTP %s" % e.code)
+    if len(ciphertext) > MEDIA_MAX_BYTES:
+        raise RuntimeError("downloaded media exceeds %d bytes" % MEDIA_MAX_BYTES)
+    aes_key_b64 = (media or {}).get("aes_key") or ""
+    if not aes_key_b64:
+        log("%s: no aes_key, keeping raw bytes (%d)" % (label, len(ciphertext)))
+        return ciphertext
+    key = _parse_aes_key(aes_key_b64)
+    plain = _aes_ecb_decrypt(ciphertext, key)
+    log("%s: downloaded %d bytes, decrypted to %d" % (label, len(ciphertext), len(plain)))
+    return plain
+
+
+def _guess_image_ext(data):
+    """Extension from magic bytes (WeChat images are almost always JPEG)."""
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ".bin"
+
+
+def _receive_image_item(item, message_id, index):
+    """Download + decrypt one inbound image item; save it, return its path.
+
+    image_item carries media {encrypt_query_param, aes_key} and may
+    also carry its own aeskey hex string (upstream media-download.ts:
+    image_item.aeskey wins, else media.aes_key). Raises on failure;
+    the caller logs and queues the message without the image.
+    """
+    img = item.get("image_item") or {}
+    media = dict(img.get("media") or {})
+    aeskey_hex = (img.get("aeskey") or "").strip()
+    if aeskey_hex and not media.get("aes_key"):
+        try:
+            raw = bytes.fromhex(aeskey_hex)
+        except ValueError:
+            raw = b""
+        if len(raw) == 16:
+            media["aes_key"] = base64.b64encode(raw).decode("ascii")
+    label = "image %s[%d]" % (message_id, index)
+    plain = _download_media(media, label)
+    ext = _guess_image_ext(plain)
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    path = os.path.join(IMAGES_DIR, "%s_%d%s" % (message_id, index, ext))
+    with open(path, "wb") as f:
+        f.write(plain)
+    os.chmod(path, 0o600)
+    return path
 
 
 def _get_typing_ticket(to, context, token, base, force=False):
