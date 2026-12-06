@@ -474,6 +474,9 @@ def cmd_serve(args):
     log("serving; owner=%s pid=%d" % (owner, os.getpid()))
     hb_secs = _cfg_int("serve_heartbeat_secs", DEFAULT_HEARTBEAT_SECS)
     ack_immediate = _cfg_bool("ack_immediate", True)
+    # Per-run counters; a non-zero error line is the evidence that was
+    # missing when serve exited (README: 死因未定, FATAL 0).
+    stats = {"errors": 0}
     last_heartbeat = time.time()
     backoff = 5
     while not stop_requested:
@@ -518,56 +521,66 @@ def cmd_serve(args):
         advance_cursor = True
         fresh = 0
         for msg in resp.get("msgs") or []:
-            mid = str(msg.get("message_id", "")) or msg.get("client_id", "")
-            if not mid or mid in seen:
+            try:
+                mid = str(msg.get("message_id", "")) or msg.get("client_id", "")
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                if len(seen) > 2000:
+                    seen = set(list(seen)[-1000:])
+                if owner and msg.get("from_user_id") and msg.get("from_user_id") != owner:
+                    log("ignoring message from non-owner sender")
+                    continue
+                text = extract_text(msg)
+                # Inbound images (item type 2): download + decrypt each
+                # one and save it under images/ (added 2026-12-03; before
+                # this, any message_type != 1 was silently skipped, so
+                # user-sent images never reached the inbox). A failed
+                # download is logged only — the message itself is still
+                # queued, without the image. Other media (voice/file/
+                # video) is still skipped, with a log line.
+                image_paths = []
+                for _idx, _item in enumerate(msg.get("item_list") or []):
+                    if _item.get("type") == 2 and _item.get("image_item"):
+                        try:
+                            image_paths.append(_receive_image_item(_item, mid, _idx))
+                        except Exception as e:
+                            log("image download failed for %s: %s" % (mid, e))
+                if not text.strip() and not image_paths:
+                    if any((_it.get("type") in (3, 4, 5)) for _it in (msg.get("item_list") or [])):
+                        log("ignoring non-image media message %s (voice/file/video not received yet)" % mid)
+                    continue
+                entry = {
+                    "message_id": mid,
+                    "from_user_id": msg.get("from_user_id", ""),
+                    "to_user_id": msg.get("to_user_id", ""),
+                    "session_id": msg.get("session_id", ""),
+                    "context_token": msg.get("context_token", ""),
+                    "text": text if text.strip() else ("[图片]" if image_paths else ""),
+                    "ts": int(time.time()),
+                }
+                if image_paths:
+                    entry["image_paths"] = image_paths
+                if append_inbox_entry(entry):
+                    fresh += 1
+                    if ack_immediate and enqueue_ack(mid):
+                        trigger_sender()
+                else:
+                    # Keep the server cursor where it is and forget the id, so
+                    # the next poll re-delivers this message instead of losing
+                    # it silently: a failed write must never look like success.
+                    advance_cursor = False
+                    seen.discard(mid)
+                    log("inbox write failed for %s; will re-deliver" % mid)
+            except Exception:
+                # One malformed message (or one image that blows up in a
+                # way _receive_image_item did not catch) must never take the
+                # whole bridge down: record it and keep the batch moving.
+                stats["errors"] += 1
+                log("message error (%d total): %s"
+                    % (stats["errors"],
+                       traceback.format_exc().replace("\n", " | ")))
                 continue
-            seen.add(mid)
-            if len(seen) > 2000:
-                seen = set(list(seen)[-1000:])
-            if owner and msg.get("from_user_id") and msg.get("from_user_id") != owner:
-                log("ignoring message from non-owner sender")
-                continue
-            text = extract_text(msg)
-            # Inbound images (item type 2): download + decrypt each
-            # one and save it under images/ (added 2026-12-03; before
-            # this, any message_type != 1 was silently skipped, so
-            # user-sent images never reached the inbox). A failed
-            # download is logged only — the message itself is still
-            # queued, without the image. Other media (voice/file/
-            # video) is still skipped, with a log line.
-            image_paths = []
-            for _idx, _item in enumerate(msg.get("item_list") or []):
-                if _item.get("type") == 2 and _item.get("image_item"):
-                    try:
-                        image_paths.append(_receive_image_item(_item, mid, _idx))
-                    except Exception as e:
-                        log("image download failed for %s: %s" % (mid, e))
-            if not text.strip() and not image_paths:
-                if any((_it.get("type") in (3, 4, 5)) for _it in (msg.get("item_list") or [])):
-                    log("ignoring non-image media message %s (voice/file/video not received yet)" % mid)
-                continue
-            entry = {
-                "message_id": mid,
-                "from_user_id": msg.get("from_user_id", ""),
-                "to_user_id": msg.get("to_user_id", ""),
-                "session_id": msg.get("session_id", ""),
-                "context_token": msg.get("context_token", ""),
-                "text": text if text.strip() else ("[图片]" if image_paths else ""),
-                "ts": int(time.time()),
-            }
-            if image_paths:
-                entry["image_paths"] = image_paths
-            if append_inbox_entry(entry):
-                fresh += 1
-                if ack_immediate and enqueue_ack(mid):
-                    trigger_sender()
-            else:
-                # Keep the server cursor where it is and forget the id, so
-                # the next poll re-delivers this message instead of losing
-                # it silently: a failed write must never look like success.
-                advance_cursor = False
-                seen.discard(mid)
-                log("inbox write failed for %s; will re-deliver" % mid)
         if fresh:
             log("queued %d new message(s)" % fresh)
         if not advance_cursor:
