@@ -52,6 +52,9 @@
 - `fix/rescue-lease-and-send-durability`（基于 `fix/leftover-issues`）：心跳租约（`--for`）修长调用被
   误判、`reply_and_linger.py` 后台心跳与按批次发送超时、三处原子写补 fsync、serve 写失败独立退避、
   linger 交接失败回落唤醒。方案与验证见 [docs/plan-rescue-lease.md](docs/plan-rescue-lease.md)。
+- `fix/retry-queue-self-contained`（基于 `review/optimizations-batch1`）：汇总评审三个并行分支，
+  并修掉「inbox 归档把媒体重试的联系人一起搬走」——重试条目自带收件人，归档跳过仍被引用的行。
+  见 [docs/plan-review-20261207-branches.md](docs/plan-review-20261207-branches.md)。
 - `fix/media-retry-claim-and-journal`（基于 `fix/leftover-issues` 顶端）：给媒体重试队列补认领（防止两个
   发送进程重发同一张图）、无联系人条目改为 3 次上限、ack/status 不再进重试队列、journal 定期压缩。
   方案与验证见 [docs/plan-media-retry-hardening.md](docs/plan-media-retry-hardening.md)。

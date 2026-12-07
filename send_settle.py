@@ -19,7 +19,7 @@ from send_deliver import (queue_media_retry,
 from send_claim import claim_key, line_key
 
 
-def settle(claimed, sent, unknown, failed, acked_add, requeue):
+def settle(claimed, sent, unknown, failed, acked_add, requeue, lookup=None):
     """Apply one run's outcome; returns (retry_rows, requeued_rows)."""
     retry_rows = []
     with st.state_lock():
@@ -89,7 +89,7 @@ def settle(claimed, sent, unknown, failed, acked_add, requeue):
         # it goes to the retry queue only.
         retry_rows, requeue = split_retry_rows(requeue, mixed)
         if retry_rows:
-            queue_media_retry(retry_rows)
+            queue_media_retry(retry_rows, lookup=lookup)
         # Re-queue everything else that definitely did not go out.
         requeued = []
         if requeue:

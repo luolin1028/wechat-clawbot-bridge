@@ -60,7 +60,7 @@ def main():
     result = deliver(claimed, lookup)
     retry_rows, _requeued = settle(claimed, result["sent"], result["unknown"],
                                    result["failed"], result["acked_add"],
-                                   result["requeue"])
+                                   result["requeue"], lookup=lookup)
     if retry_rows:
         schedule_media_retry()
 

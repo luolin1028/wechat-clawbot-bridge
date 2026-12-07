@@ -1235,6 +1235,7 @@ def cmd_send_media(args, media_type):
         log("send-media unknown delivery, not retrying")
         print("SEND_UNKNOWN")
         return SEND_UNKNOWN
+
     log("send-media rejected: %s" % json.dumps(resp, ensure_ascii=False)[:500] if resp else "no response")
     print("SEND_FAILED")
     return SEND_NOT_SENT
@@ -1265,6 +1266,9 @@ def cmd_send(args):
 
 
 INBOX_OLD = os.path.join(BASE_DIR, "inbox.old.jsonl")
+MEDIA_RETRY_FILE = os.path.join(BASE_DIR, "media_retry.jsonl")
+TO_REPLY_FILE = os.path.join(BASE_DIR, "to_reply.json")
+SENDING_FILE = os.path.join(BASE_DIR, "sending.json")
 INBOX_COMPACT_MIN_LINES = _cfg_int("inbox_compact_min_lines", 2000)
 INBOX_OLD_MAX_BYTES = 5 * 1024 * 1024
 IMAGES_TTL_DAYS = _cfg_int("images_ttl_days", 7)
@@ -1277,6 +1281,45 @@ def _read_lines_raw(path):
             return f.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return []
+
+
+def _referenced_message_ids():
+    """Message ids that still have live work; compaction must keep their rows.
+
+    compact_inbox only archives ids present in processed.json, but a closed
+    message can still depend on its inbox row:
+      - a parked line in media_retry.jsonl needs the recipient from that row;
+      - a task still listed in to_reply.json needs its text and token;
+      - an unexpired claim in sending.json is being sent right now.
+    Archiving such a row makes the later read find nothing and fail quietly
+    (the media then burns its attempts and is dropped).
+    """
+    ids = set()
+    for path in (MEDIA_RETRY_FILE, TO_REPLY_FILE):
+        try:
+            data = json.loads(open(path, encoding="utf-8").read() or "[]")
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, list):
+            for e in data:
+                if isinstance(e, dict) and e.get("message_id"):
+                    ids.add(str(e["message_id"]))
+    try:
+        sending = json.loads(open(SENDING_FILE, encoding="utf-8").read() or "{}")
+    except (OSError, ValueError):
+        sending = {}
+    if isinstance(sending, dict):
+        now = int(time.time())
+        for k, v in sending.items():
+            if not isinstance(v, dict) or "|" not in k:
+                continue
+            try:
+                exp = v.get("expires_ts") or (int(v.get("at") or 0) + 480)
+            except (TypeError, ValueError):
+                exp = 0
+            if exp > now:
+                ids.add(str(k.split("|", 1)[0]))
+    return ids
 
 
 def compact_inbox():
@@ -1293,6 +1336,7 @@ def compact_inbox():
     if not os.path.exists(INBOX_FILE):
         return 0
     processed = set(str(x) for x in load_json(PROCESSED_FILE, []))
+    protected = _referenced_message_ids()
     fd = os.open(STATE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -1309,7 +1353,7 @@ def compact_inbox():
                 kept.append(line)  # unparseable: never drop
                 continue
             mid = str(obj.get("message_id") or "")
-            if mid and mid in processed:
+            if mid and mid in processed and mid not in protected:
                 moved.append(line)
             else:
                 kept.append(line)

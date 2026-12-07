@@ -1061,5 +1061,92 @@ class IdentityAndProbeTests(unittest.TestCase):
         self.assertNotIn("u1", raw)
 
 
+class RetryQueueSelfContainedTests(unittest.TestCase):
+    """2026-12-07: a parked media line must survive inbox compaction."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        import send_state  # noqa: E402
+        import send_claim  # noqa: E402
+        import send_deliver  # noqa: E402
+        self.bridge, self.st = bridge, send_state
+        self.sc, self.sd = send_claim, send_deliver
+        self._saved = {}
+        for mod, names in (
+            (bridge, ["INBOX_FILE", "PROCESSED_FILE", "INBOX_OLD", "LOG_FILE",
+                      "STATE_LOCK", "MEDIA_RETRY_FILE", "TO_REPLY_FILE",
+                      "SENDING_FILE", "IMAGES_DIR"]),
+            (send_state, ["INBOX", "PROCESSED", "PROCESSING", "REPLIES",
+                          "TO_REPLY", "LOCK", "SENDING", "ACKED", "JOURNAL",
+                          "UNCONFIRMED", "MEDIA_RETRY"]),
+        ):
+            for n in names:
+                self._saved[(mod.__name__, n)] = getattr(mod, n)
+                setattr(mod, n, str(self.tmp / getattr(mod, n).split("/")[-1]))
+        for n in ("INBOX_COMPACT_MIN_LINES", "IMAGES_TTL_DAYS"):
+            self._saved[("bridge", n)] = getattr(bridge, n)
+        bridge.INBOX_COMPACT_MIN_LINES = 1   # archive from the very first row
+        bridge.IMAGES_TTL_DAYS = 7
+
+    def tearDown(self):
+        for (mod_name, n), value in self._saved.items():
+            mod = sys.modules[mod_name]
+            setattr(mod, n, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _seed_closed_message_with_parked_media(self):
+        now = int(time.time())
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": "m9", "from_user_id": "u1",
+            "context_token": "tok9", "text": "发张图", "ts": now})
+        write(self.tmp / "processed.json", ["m9"])
+        write(self.tmp / "sending.json", [])
+        self.sd.queue_media_retry(
+            [{"message_id": "m9", "kind": "final", "media_cmd": "send-image",
+              "media_path": "/tmp/m9.png", "text": ""}],
+            rc=2, lookup={"m9": ("u1", "tok9")})
+
+    def test_parked_entry_carries_the_recipient(self):
+        self._seed_closed_message_with_parked_media()
+        entry = self.sd.load_media_retry()[0]
+        self.assertEqual(entry["to_user_id"], "u1")
+        self.assertEqual(entry["context_token"], "tok9")
+
+    def test_retry_still_works_after_inbox_is_archived(self):
+        """The bug: compaction removed the only place the retry read the
+        recipient from, so the parked image died after 3 attempts."""
+        self._seed_closed_message_with_parked_media()
+        self.assertEqual(self.bridge.compact_inbox(), 0)   # protected row stays
+        calls = []
+        sent, kept, dropped = self.sd.drain_media_retry(
+            self.sc.load_lookup(),
+            send=lambda r, c: calls.append(c) or 0)
+        self.assertEqual(sent, ["m9"])
+        self.assertEqual(calls, [("u1", "tok9")])
+        self.assertEqual(self.sd.load_media_retry(), [])
+
+    def test_fallback_to_stored_contact_when_row_is_gone(self):
+        self._seed_closed_message_with_parked_media()
+        (self.tmp / "inbox.jsonl").write_text("", encoding="utf-8")  # archived anyway
+        calls = []
+        sent, kept, dropped = self.sd.drain_media_retry(
+            {}, send=lambda r, c: calls.append(c) or 0)
+        self.assertEqual(sent, ["m9"])
+        self.assertEqual(calls, [("u1", "tok9")])
+
+    def test_unrelated_processed_rows_are_still_archived(self):
+        self._seed_closed_message_with_parked_media()
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": "other", "from_user_id": "u1",
+            "context_token": "tokO", "text": "旧消息", "ts": 1})
+        write(self.tmp / "processed.json", ["m9", "other"])
+        self.assertEqual(self.bridge.compact_inbox(), 1)
+        left = [json.loads(l)["message_id"]
+                for l in (self.tmp / "inbox.jsonl").read_text().splitlines() if l.strip()]
+        self.assertEqual(left, ["m9"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

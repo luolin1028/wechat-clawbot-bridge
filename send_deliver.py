@@ -59,13 +59,19 @@ def load_media_retry():
     entries = st.load_json(st.MEDIA_RETRY, [])
     return entries if isinstance(entries, list) else []
 
-def queue_media_retry(rows, rc=None):
+def queue_media_retry(rows, rc=None, lookup=None):
     """Park a composed line that failed *after* part of the reply went out.
 
     It must not go back into replies.jsonl: that file means "this message
     still needs an answer", so re-queuing there makes the next worker
     compose the whole reply again and the delivered part is repeated. The
     retry queue is send-only: same line, no new composition, no hooks.
+
+    The entry also carries the recipient (to_user_id / context_token) taken
+    from `lookup`. A parked line belongs to a message that is already
+    closed, so its inbox row is exactly the kind of row inbox compaction
+    archives; without this copy the retry finds no recipient, burns its
+    three attempts and drops the image (reproduced 2026-12-07).
     """
     entries = load_media_retry()
     index = {}
@@ -84,6 +90,10 @@ def queue_media_retry(rows, rc=None):
                  "first_ts": now}
             entries.append(e)
             index[key] = e
+        contact = (lookup or {}).get(str(r["message_id"]))
+        if contact and contact[0] and contact[1]:
+            e["to_user_id"] = contact[0]
+            e["context_token"] = contact[1]
         e["last_rc"] = rc
         e["last_ts"] = now
     st.atomic_write(st.MEDIA_RETRY, entries)
@@ -140,6 +150,12 @@ def drain_media_retry(lookup, send=None, claim=False):
             continue
         mid = str(e["message_id"])
         contact = lookup.get(mid)
+        if not contact or not contact[0] or not contact[1]:
+            # The inbox row may already be archived (this message was closed
+            # on purpose): fall back to the recipient stored with the entry.
+            stored = (e.get("to_user_id"), e.get("context_token"))
+            if stored[0] and stored[1]:
+                contact = stored
         if not contact or not contact[0] or not contact[1]:
             # Same cap as a failed send: an entry whose contact never
             # appears used to be kept forever, so the queue and the file
