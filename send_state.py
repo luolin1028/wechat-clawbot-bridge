@@ -13,6 +13,7 @@ import time
 from contextlib import contextmanager
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(BRIDGE_DIR, "bridge_config.json")
 INBOX = os.path.join(BRIDGE_DIR, "inbox.jsonl")
 PROCESSED = os.path.join(BRIDGE_DIR, "processed.json")
 PROCESSING = os.path.join(BRIDGE_DIR, "processing.json")
@@ -25,16 +26,32 @@ ACKED = os.path.join(BRIDGE_DIR, "acked.json")
 # Per-send subprocess timeouts. Media is much slower than text: bridge.py
 # send-image/send-file/send-video can do two getuploadurl (20 s) + two CDN
 # uploads (120 s) + sendmessage (30 s), ~310 s worst case.
-SEND_TIMEOUT_TEXT = 180
-SEND_TIMEOUT_MEDIA = 360
-CLAIM_TTL_SECS = 420   # floor: covers one 360 s media send plus slack
-MAX_CLAIM_TTL_SECS = 1800  # same ceiling reply_and_linger.py uses
+def _cfg_int(key, default):
+    """Read a positive int from bridge_config.json, falling back quietly.
+
+    bridge_config.json is the single source of truth for these timing
+    constants (README/AGENTS already claim it is). send_replies.py runs as a
+    new process per round, so the values are re-read every time; editing the
+    config takes effect without touching code.
+    """
+    try:
+        with open(CONFIG) as f:
+            val = int(json.load(f).get(key, default))
+        return val if val > 0 else default
+    except (OSError, ValueError, TypeError, AttributeError):
+        return default
+
+
+SEND_TIMEOUT_TEXT = _cfg_int("send_timeout_text_secs", 180)
+SEND_TIMEOUT_MEDIA = _cfg_int("send_timeout_media_secs", 360)
+CLAIM_TTL_SECS = _cfg_int("claim_ttl_secs", 420)  # floor: one media send + slack
+MAX_CLAIM_TTL_SECS = _cfg_int("max_claim_ttl_secs", 1800)
 
 JOURNAL = os.path.join(BRIDGE_DIR, "sending_lines.jsonl")
 UNCONFIRMED = os.path.join(BRIDGE_DIR, "unconfirmed_sends.jsonl")
 MEDIA_RETRY = os.path.join(BRIDGE_DIR, "media_retry.jsonl")
-MEDIA_RETRY_MAX_ATTEMPTS = 3
-MEDIA_RETRY_DELAY = 90
+MEDIA_RETRY_MAX_ATTEMPTS = _cfg_int("media_retry_max_attempts", 3)
+MEDIA_RETRY_DELAY = _cfg_int("media_retry_delay_secs", 90)
 
 JOURNAL_COMPACT_MIN_LINES = 5000
 JOURNAL_MAX_AGE_SECS = 7 * 86400

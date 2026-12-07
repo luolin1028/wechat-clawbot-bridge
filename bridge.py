@@ -81,11 +81,24 @@ def _cfg_int(key, default):
 
 stop_requested = False
 
+# Log rotation: bridge.log is append-only and grows forever (one heartbeat
+# line per serve_heartbeat_secs plus one line per message). Keep a single
+# previous generation so a long-running box cannot fill the disk with logs.
+LOG_MAX_BYTES = _cfg_int("log_max_bytes", 5 * 1024 * 1024)
+
 
 def log(msg):
     line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line, flush=True)
     try:
+        # Rotate once past the cap, keeping one previous generation. Best
+        # effort and racy across processes (serve + bridge.py subprocs); a
+        # lost rename only costs a log line, never data.
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX_BYTES:
+            try:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            except OSError:
+                pass
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
@@ -140,9 +153,11 @@ def _boot_id():
 def log_heartbeat():
     rss = _rss_kb()
     oom = _cgroup_oom_kills()
-    log("heartbeat pid=%d rss_kb=%s cgroup_oom_kill=%s"
+    free = _free_mb()
+    log("heartbeat pid=%d rss_kb=%s cgroup_oom_kill=%s free_mb=%s"
         % (os.getpid(), "n/a" if rss is None else rss,
-           "n/a" if oom is None else oom))
+           "n/a" if oom is None else oom,
+           "n/a" if free is None else free))
     # The same beat drives systemd's WatchdogSec: one liveness signal, two
     # consumers, so the log and the supervisor can never disagree.
     _sd_notify("WATCHDOG=1")
@@ -221,13 +236,15 @@ def _with_retry(what, fn, attempts=4, base_delay=0.5):
             delay *= 2
     return False
 def append_inbox_entry(entry):
-    """Append one inbox line, flushed to disk, with a bounded retry."""
-    def _write():
-        with open(INBOX_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    return _with_retry("inbox append", _write)
+    """Append one inbox line, flushed to disk, with a bounded retry.
+
+    Uses the shared .state.lock (via _append_locked) so a concurrent inbox
+    compaction cannot rewrite the file between our read and write and drop
+    the line. _append_locked is defined below; Python resolves it at call
+    time.
+    """
+    line = json.dumps(entry, ensure_ascii=False)
+    return _with_retry("inbox append", lambda: _append_locked(INBOX_FILE, line))
 def save_cursor(state):
     """Persist the getUpdates cursor without letting a bad disk kill serve."""
     return _with_retry("cursor save", lambda: save_json(CURSOR_FILE, state))
@@ -338,6 +355,21 @@ def enqueue_ack(mid, count=1):
                        "text": text}, ensure_ascii=False)
     return _with_retry("ack enqueue", lambda: _append_locked(REPLIES_FILE, line),
                        attempts=2)
+# Popened sender children. serve is long-lived, so a child we never wait()
+# for becomes a zombie until serve exits. We cannot use SIGCHLD=SIG_IGN: that
+# would make every subprocess.run() (send_line, openssl AES, run_script) fail
+# to collect its returncode. Instead keep the Popen objects and poll() them
+# from the serve loop.
+_sender_children = []
+
+
+def _reap_children():
+    """Drop finished sender children so they do not accumulate as zombies."""
+    for p in list(_sender_children):
+        if p.poll() is not None:
+            _sender_children.remove(p)
+
+
 def trigger_sender():
     """Fire-and-forget send_replies.py so the ack leaves now, not next tick.
 
@@ -349,10 +381,11 @@ def trigger_sender():
     """
     try:
         with open(SEND_LOG, "a", encoding="utf-8") as out:
-            subprocess.Popen([sys.executable, SEND_REPLIES], cwd=BASE_DIR,
-                             stdin=subprocess.DEVNULL, stdout=out,
-                             stderr=subprocess.STDOUT,
-                             start_new_session=True)
+            proc = subprocess.Popen([sys.executable, SEND_REPLIES], cwd=BASE_DIR,
+                                    stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        _sender_children.append(proc)
         return True
     except OSError as e:
         log("ack sender launch failed: %s" % e)
@@ -611,6 +644,12 @@ def cmd_serve(args):
     log("serve starting; pid=%d base=%s boot_id=%s" % (os.getpid(), base, _boot_id() or "n/a"))
     check_disk_space()
     try:
+        _arch, _imgs = maintain()
+        log("maintain: archived %d inbox line(s), removed %d old image(s)"
+            % (_arch, _imgs))
+    except Exception as e:
+        log("maintain failed (continuing): %s" % e)
+    try:
         post(base, "/ilink/bot/msg/notifystart", {"base_info": base_info()}, token=token, timeout=15)
     except Exception as e:
         log("notifyStart failed (continuing): %s" % e)
@@ -632,6 +671,7 @@ def cmd_serve(args):
     last_heartbeat = time.time()
     backoff = 5
     while not stop_requested:
+        _reap_children()
         # Also called after each backoff sleep below, so a run of failed
         # polls cannot make the heartbeat look like a crash gap.
         last_heartbeat = _beat_if_due(last_heartbeat, hb_secs)
@@ -1224,6 +1264,128 @@ def cmd_send(args):
     return SEND_NOT_SENT
 
 
+INBOX_OLD = os.path.join(BASE_DIR, "inbox.old.jsonl")
+INBOX_COMPACT_MIN_LINES = _cfg_int("inbox_compact_min_lines", 2000)
+INBOX_OLD_MAX_BYTES = 5 * 1024 * 1024
+IMAGES_TTL_DAYS = _cfg_int("images_ttl_days", 7)
+
+
+def _read_lines_raw(path):
+    """Read a jsonl file as raw lines, bytes->str, never raising."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+
+def compact_inbox():
+    """Move already-processed inbox lines into inbox.old.jsonl.
+
+    inbox.jsonl only ever grows: serve appends, and every reader (hook jq,
+    linger_watch, prepare_reply, send_claim.load_lookup) scans the whole file
+    every 2-5 s. Archiving the lines whose message ids are in processed.json
+    keeps the hot file small without losing anything a reader still needs
+    (unprocessed lines stay). Runs under .state.lock, the same lock
+    append_inbox_entry now uses, so a line cannot slip between our read and
+    rewrite. Returns the number of lines archived; 0 under the threshold.
+    """
+    if not os.path.exists(INBOX_FILE):
+        return 0
+    processed = set(str(x) for x in load_json(PROCESSED_FILE, []))
+    fd = os.open(STATE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        lines = _read_lines_raw(INBOX_FILE)
+        if len(lines) < INBOX_COMPACT_MIN_LINES:
+            return 0
+        kept, moved = [], []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                kept.append(line)  # unparseable: never drop
+                continue
+            mid = str(obj.get("message_id") or "")
+            if mid and mid in processed:
+                moved.append(line)
+            else:
+                kept.append(line)
+        if not moved:
+            return 0
+        try:
+            if (os.path.exists(INBOX_OLD)
+                    and os.path.getsize(INBOX_OLD) > INBOX_OLD_MAX_BYTES):
+                os.replace(INBOX_OLD, INBOX_OLD + ".1")
+        except OSError:
+            pass
+        with open(INBOX_OLD, "a", encoding="utf-8") as f:
+            for line in moved:
+                f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        tmp = INBOX_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for line in kept:
+                f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, INBOX_FILE)
+        return len(moved)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def clean_images():
+    """Delete inbound images older than images_ttl_days. Best effort."""
+    cutoff = time.time() - IMAGES_TTL_DAYS * 86400
+    removed = 0
+    try:
+        names = os.listdir(IMAGES_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        path = os.path.join(IMAGES_DIR, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def maintain():
+    """Periodic housekeeping: archive processed inbox lines, prune images.
+
+    Called once at serve startup and available as `bridge.py maintain` for a
+    daily cron. Never raises: housekeeping must not stop the bridge.
+    """
+    archived = 0
+    removed = 0
+    try:
+        archived = compact_inbox()
+    except Exception as e:
+        log("inbox compaction failed: %s" % e)
+    try:
+        removed = clean_images()
+    except Exception as e:
+        log("image cleanup failed: %s" % e)
+    return archived, removed
+
+
+def cmd_maintain(args):
+    archived, removed = maintain()
+    print(json.dumps({"archived": archived, "images_removed": removed},
+                     ensure_ascii=False))
+    return 0
+
+
 def cmd_status(args):
     auth = load_auth()
     n_inbox = 0
@@ -1271,6 +1433,7 @@ def main():
         m.add_argument("--context", default="")
         m.add_argument("--file", required=True)
     sub.add_parser("status", help="show login state and queue counts")
+    sub.add_parser("maintain", help="archive processed inbox lines, prune old images")
     args = ap.parse_args()
     if args.cmd == "login":
         return cmd_login(args)
@@ -1286,6 +1449,8 @@ def main():
         return cmd_send_media(args, {"send-image": 2, "send-file": 4, "send-video": 5}[args.cmd])
     if args.cmd == "status":
         return cmd_status(args)
+    if args.cmd == "maintain":
+        return cmd_maintain(args)
     return 2
 
 

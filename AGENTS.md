@@ -15,7 +15,8 @@ models, no multi-model routing.
 ## 1. Prerequisites
 
 - Python 3.10+ and the `openssl` CLI (AES-128-ECB via openssl; the bridge
-  itself is stdlib-only, no pip packages needed to run).
+  itself is stdlib-only, no pip packages needed to run). Without `openssl`
+  on PATH, image/file/video send and receive fail; plain text still works.
 - The `qrcode` pip package only if you want to render the QR code to a PNG
   (`make_qr.py`); otherwise show the user the `qrcode_img_content` URL.
 - A WeChat account the user can scan a QR code with. The account that
@@ -52,6 +53,10 @@ replacement, and serve stays down until something reinstalls it. The
 `systemd/` unit is kept only as an optional alternative for stable
 servers where `/etc` persists.
 
+Also run `python3 bridge.py maintain` once a day (cron or equivalent): it
+archives already-processed inbox lines into `inbox.old.jsonl` and deletes
+inbound images older than `images_ttl_days`. serve also runs it at startup.
+
 ## 4. Wire the inbox hook
 
 Copy `hooks/wechat-clawbot-inbox.sh` to `~/hooks/scripts/` and
@@ -77,7 +82,8 @@ wake dominates; wake-to-started median 16 s in production).
 
 - `bridge_config.json` is the single source of truth for timeouts
   (`stale_secs` 120, `worker_touch_secs` 60, `serve_heartbeat_secs` 60,
-  `linger_heartbeat_secs` 30) and for `ack_immediate` (default false:
+  `linger_heartbeat_secs` 30; plus send/claim/retry timeouts, `log_max_bytes`,
+  `inbox_compact_min_lines`, `images_ttl_days`) and for `ack_immediate` (default false:
   the user decided a confirmation on every message is noise; set true
   and restart serve to enable one batched ack per batch).
 - Never send status lines ("Muse 已启动，正在执行。" or similar).

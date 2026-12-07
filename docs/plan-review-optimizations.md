@@ -85,3 +85,30 @@
 ## 六、回滚
 
 - 纯文本/常量与一处等价删除：`git revert` 本提交即可，无状态文件迁移、无数据重放风险。
+
+## 七、Batch 2/3 落地情况（第二次提交）
+
+### 已落地（Batch 2 + 部分 Batch 3）
+
+- **P1-0 超时常量收口**：`send_state.py` 的 `SEND_TIMEOUT_TEXT/MEDIA`、`CLAIM_TTL_SECS`、`MAX_CLAIM_TTL_SECS`、`MEDIA_RETRY_MAX_ATTEMPTS`、`MEDIA_RETRY_DELAY` 改从 `bridge_config.json` 读（键 `send_timeout_text_secs` 等），缺省回落原值，行为等价。config 已同步补键。
+- **P1-1 inbox 归档**：新增 `compact_inbox()`，在 `.state.lock` 下把 `processed.json` 命中的 inbox 行移入 `inbox.old.jsonl`（超 5MB 轮转 `.1`）；`append_inbox_entry` 改走同一 `.state.lock`（`_append_locked`），避免读改写丢行；未处理与不可解析行一律保留；行数低于 `inbox_compact_min_lines`（默认 2000）不动作。
+- **P1-2 images TTL**：新增 `clean_images()`，删除 `images/` 下 mtime 早于 `images_ttl_days`（默认 7）的文件。
+- **P1-3 日志轮转**：`log()` 超 `log_max_bytes`（默认 5MB）时把 `bridge.log` 轮转为 `.1`，保留一代。
+- **P1-4 子进程回收**：`trigger_sender` 保存 `Popen` 到 `_sender_children`，serve 每轮 `_reap_children()` 用 `poll()` 回收。**未用 `SIGCHLD=SIG_IGN`**（会破坏 `subprocess.run` 的 returncode）。
+- **P1-5 心跳带磁盘**：`log_heartbeat` 增加 `free_mb`。
+- **运维入口**：新增 `bridge.py maintain`；serve 启动自动跑一次 `maintain()`。
+- **P2-4 文档**：README/AGENTS 补 `openssl` 依赖与每日 `maintain` cron。
+
+### 未落地（明确不做，附原因）
+
+- **P2-2 图片下载异步化**：会改变「消息落 inbox 时 `image_paths` 是否就绪」的语义，worker 可能读到未就绪的图；需真机并发验证，本轮不改。
+- **P2-3 settle 合并写**：动核心状态机（processed/sending/processing/acked/to_reply 的一致性边界），收益仅 fsync 次数；无法本地跑契约测试时不值得冒风险。
+- **P3-1 `bridge.py` 大拆分**：大重构，必须配合完整契约测试分批做，本轮不做。
+- **P3-2 清 `_sd_notify`**：`systemd/` 仍作为可选监督方式保留，清掉会破坏其 `Type=notify`/Watchdog；保留。
+- **P2-1 `X-WECHAT-UIN`**：需对照上游实现确认；未确认前不动，避免引入风控回归。
+
+### 验证与风险
+
+- 12 个 `.py` 全部 `python -m py_compile` 通过。
+- 契约测试仍未在本机运行（Linux-only）。已核对 `tests/test_contract.py` 硬断言：`SEND_TIMEOUT_MEDIA(360) > SEND_TIMEOUT_TEXT(180)`、`CLAIM_TTL_SECS(420) > SEND_TIMEOUT_MEDIA(360)` 在默认值下仍成立；未发现对 config 键集的精确断言。合入前请在运行机跑 `python3 tests/test_contract.py`。
+- inbox 归档与 serve 追加都走 `.state.lock`；读者（hook/linger/prepare）读文件，归档用 atomic rename，不会读到半写文件。
