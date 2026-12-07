@@ -13,6 +13,7 @@ import time
 from contextlib import contextmanager
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(BRIDGE_DIR, "bridge_config.json")
 INBOX = os.path.join(BRIDGE_DIR, "inbox.jsonl")
 PROCESSED = os.path.join(BRIDGE_DIR, "processed.json")
 PROCESSING = os.path.join(BRIDGE_DIR, "processing.json")
@@ -23,18 +24,37 @@ SENDING = os.path.join(BRIDGE_DIR, "sending.json")
 ACKED = os.path.join(BRIDGE_DIR, "acked.json")
 
 # Per-send subprocess timeouts. Media is much slower than text: bridge.py
-# send-image/send-file/send-video can do two getuploadurl (20 s) + two CDN
-# uploads (120 s) + sendmessage (30 s), ~310 s worst case.
-SEND_TIMEOUT_TEXT = 180
-SEND_TIMEOUT_MEDIA = 360
-CLAIM_TTL_SECS = 420   # floor: covers one 360 s media send plus slack
-MAX_CLAIM_TTL_SECS = 1800  # same ceiling reply_and_linger.py uses
+# send-image/send-file/send-video can spend 60 s encrypting (openssl), then
+# two getuploadurl (20 s) + two CDN uploads (120 s) + 2 s backoff, then
+# sendmessage (30 s) -- 372 s worst case before process startup. The old
+# 360 s cap could kill the child exactly while sendmessage was in flight and
+# then report "definitely not sent", which is a duplicate on retry.
+def _cfg_int(key, default):
+    """Read a positive int from bridge_config.json, falling back quietly.
+
+    bridge_config.json is the single source of truth for these timing
+    constants (README/AGENTS already claim it is). send_replies.py runs as a
+    new process per round, so the values are re-read every time; editing the
+    config takes effect without touching code.
+    """
+    try:
+        with open(CONFIG) as f:
+            val = int(json.load(f).get(key, default))
+        return val if val > 0 else default
+    except (OSError, ValueError, TypeError, AttributeError):
+        return default
+
+
+SEND_TIMEOUT_TEXT = _cfg_int("send_timeout_text_secs", 180)
+SEND_TIMEOUT_MEDIA = _cfg_int("send_timeout_media_secs", 420)
+CLAIM_TTL_SECS = _cfg_int("claim_ttl_secs", 480)  # floor: covers one 420 s media send plus slack
+MAX_CLAIM_TTL_SECS = _cfg_int("max_claim_ttl_secs", 1800)
 
 JOURNAL = os.path.join(BRIDGE_DIR, "sending_lines.jsonl")
 UNCONFIRMED = os.path.join(BRIDGE_DIR, "unconfirmed_sends.jsonl")
 MEDIA_RETRY = os.path.join(BRIDGE_DIR, "media_retry.jsonl")
-MEDIA_RETRY_MAX_ATTEMPTS = 3
-MEDIA_RETRY_DELAY = 90
+MEDIA_RETRY_MAX_ATTEMPTS = _cfg_int("media_retry_max_attempts", 3)
+MEDIA_RETRY_DELAY = _cfg_int("media_retry_delay_secs", 90)
 
 JOURNAL_COMPACT_MIN_LINES = 5000
 JOURNAL_MAX_AGE_SECS = 7 * 86400
@@ -47,6 +67,15 @@ MEDIA_FIELDS = (("image", "send-image"), ("file", "send-file"),
                 ("video", "send-video"))
 MEDIA_CMD_FIELD = {"send-image": "image", "send-file": "file",
                    "send-video": "video"}
+
+
+class StateCorrupt(Exception):
+    """A state file exists but cannot be trusted.
+
+    Missing files are a fresh install (empty state); an unreadable or
+    wrongly-shaped one is a state error. Callers fail closed: no claim, no
+    truncation, no overwrite, because "empty" would replay all history.
+    """
 
 
 @contextmanager
@@ -172,6 +201,24 @@ def load_json(path, default):
     except (FileNotFoundError, ValueError):
         return default
 
+def load_processed():
+    """Read processed.json, failing closed on corruption.
+
+    send_state is the single state reader for the send layers; returning
+    [] for a truncated file would re-answer every message in the inbox.
+    A missing file is a fresh install and is fine.
+    """
+    if not os.path.exists(PROCESSED):
+        return []
+    try:
+        with open(PROCESSED) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise StateCorrupt("processed.json is unreadable: %s" % e)
+    if not isinstance(data, list):
+        raise StateCorrupt("processed.json is not a JSON array")
+    return data
+
 def atomic_write(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -182,6 +229,23 @@ def atomic_write(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+def atomic_write_lines(path, records):
+    """Atomically rewrite a JSONL file and fsync it before the rename."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def read_lines(path):
     out = []
@@ -202,11 +266,11 @@ def read_lines(path):
 def journal_append(records):
     """Durably record what was claimed and how each send ended.
 
-    Claiming truncates replies.jsonl, so without this a process killed
+    Claiming rewrites replies.jsonl, so without this a process killed
     mid-send (machine swaps every ~2 h, kills by PID) leaves the claimed
     replies nowhere: no file, no retry, no trace. Appended and fsynced
-    before the truncation for exactly that reason. Best effort: a journal
-    failure must never block a send.
+    before the rewrite for exactly that reason. A failure is reported to
+    the claim layer, which then aborts without removing any line.
     """
     records = [r for r in records if r]
     if not records:
