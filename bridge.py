@@ -515,6 +515,49 @@ def extract_text(msg):
     return "".join(parts)
 
 
+MEDIA_PROBE = os.path.join(BASE_DIR, "media_probe.jsonl")
+MEDIA_TYPES = {3: "voice", 4: "file", 5: "video"}
+
+
+def probe_media_shape(msg, mid):
+    """Record the raw shape of a media message we cannot handle yet.
+
+    The type numbers for voice/file/video come from a code comment and were
+    never checked against a real message (docs/plan-leftover-issues.md says
+    so). Instead of guessing, the first message of each unknown type dumps
+    its type numbers and item key names here; the next real voice message
+    then settles the mapping with evidence. Key names only: no text, no
+    media bytes, no user id.
+    """
+    try:
+        mt = msg.get("message_type")
+        seen = set()
+        if os.path.exists(MEDIA_PROBE):
+            with open(MEDIA_PROBE, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        seen.add(json.loads(line).get("message_type"))
+                    except ValueError:
+                        continue
+        if mt in seen:
+            return False
+        items = [{"type": it.get("type"),
+                  "keys": sorted(k for k in it.keys() if k != "type")}
+                 for it in (msg.get("item_list") or [])]
+        rec = {"message_type": mt,
+               "guessed_kind": MEDIA_TYPES.get(mt, "unknown"),
+               "items": items, "ts": int(time.time())}
+        with open(MEDIA_PROBE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        log("media probe: message_type=%s guessed=%s items=%s"
+            % (mt, rec["guessed_kind"], items))
+        return True
+    except OSError:
+        return False
+
+
 def _from_owner(msg, owner):
     """True only for a message from the bound user.
 
@@ -644,6 +687,7 @@ def cmd_serve(args):
                 if not text.strip() and not image_paths:
                     if any((_it.get("type") in (3, 4, 5)) for _it in (msg.get("item_list") or [])):
                         log("ignoring non-image media message %s (voice/file/video not received yet)" % mid)
+                        probe_media_shape(msg, mid)
                     continue
                 entry = {
                     "message_id": mid,

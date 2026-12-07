@@ -980,5 +980,86 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertEqual(self.sr.recover_journal(now), [])
 
 
+class IdentityAndProbeTests(unittest.TestCase):
+    """2026-12-07: pid reuse, unconfirmed rotation, media type probe."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        import send_state  # noqa: E402
+        self.bridge = bridge
+        self.st = send_state
+        self._saved = {n: getattr(send_state, n) for n in ("UNCONFIRMED",)}
+        self._saved["MEDIA_PROBE"] = bridge.MEDIA_PROBE
+        send_state.UNCONFIRMED = str(self.tmp / "unconfirmed.jsonl")
+        bridge.MEDIA_PROBE = str(self.tmp / "probe.jsonl")
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if name == "MEDIA_PROBE":
+                self.bridge.MEDIA_PROBE = value
+            else:
+                setattr(self.st, name, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_identity_accepts_the_live_process(self):
+        ident = self.st.run_identity()
+        self.assertTrue(self.st.identity_alive(ident))
+        self.assertNotIn(ident["pid"], (0, None))
+
+    def test_identity_rejects_reused_pid(self):
+        """A live pid with a different start time is not the same run."""
+        ident = self.st.run_identity()
+        ident["start"] = (ident["start"] or 0) + 12345
+        self.assertFalse(self.st.identity_alive(ident))
+
+    def test_identity_rejects_dead_and_foreign(self):
+        ident = self.st.run_identity()
+        ident["pid"] = 999999
+        self.assertFalse(self.st.identity_alive(ident))
+        other = dict(self.st.run_identity(), host="some-other-host")
+        self.assertFalse(self.st.identity_alive(other))
+        self.assertFalse(self.st.identity_alive(None))
+
+    def test_recover_journal_uses_identity_not_bare_pid(self):
+        """The crash record survived a pid that is now alive but is not us."""
+        now = int(time.time())
+        bogus = dict(self.st.run_identity())          # our own live pid
+        bogus["start"] = (bogus["start"] or 0) + 999  # but a different run
+        self.st.journal_append([{
+            "ckey": "m20|final|text", "state": "claimed",
+            "at": now - 1000, "expires_ts": now - 500,
+            "pid": bogus["pid"], "ident": bogus,
+            "message_id": "m20", "kind": "final", "text": "x"}])
+        lost = self.st.recover_journal(now)
+        self.assertEqual([r["message_id"] for r in lost], ["m20"])
+
+    def test_unconfirmed_rotates_past_the_cap(self):
+        path = self.tmp / "unconfirmed.jsonl"
+        path.write_text("x" * (self.st.UNCONFIRMED_MAX_BYTES + 10), encoding="utf-8")
+        self.assertTrue(self.st.append_unconfirmed([{"message_id": "m21"}]))
+        self.assertTrue(Path(str(path) + ".1").exists())
+        fresh = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+        self.assertEqual([r["message_id"] for r in fresh], ["m21"])
+
+    def test_media_probe_records_each_type_once(self):
+        msg = {"message_type": 3, "message_id": "m22",
+               "item_list": [{"type": 3, "voice_item": {"media": {}},
+                              "text_item": {"text": "secret"}}],
+               "from_user_id": "u1", "context_token": "tok"}
+        self.assertTrue(self.bridge.probe_media_shape(msg, "m22"))
+        self.assertFalse(self.bridge.probe_media_shape(msg, "m22"))
+        lines = [json.loads(l) for l in
+                 (self.tmp / "probe.jsonl").read_text().splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["message_type"], 3)
+        self.assertEqual(lines[0]["items"][0]["type"], 3)
+        self.assertIn("voice_item", lines[0]["items"][0]["keys"])
+        raw = (self.tmp / "probe.jsonl").read_text()
+        self.assertNotIn("secret", raw)     # key names only, never content
+        self.assertNotIn("u1", raw)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

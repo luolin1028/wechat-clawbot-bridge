@@ -53,6 +53,9 @@
 - `fix/media-retry-claim-and-journal`（基于 `fix/leftover-issues` 顶端）：给媒体重试队列补认领（防止两个
   发送进程重发同一张图）、无联系人条目改为 3 次上限、ack/status 不再进重试队列、journal 定期压缩。
   方案与验证见 [docs/plan-media-retry-hardening.md](docs/plan-media-retry-hardening.md)。
+  另外把 `send_replies.py` 拆成 state/claim/deliver/settle 四层加薄 CLI（行为等价已验证），
+  并用进程身份（pid+boot+start）修 PID 复用、给 `unconfirmed_sends.jsonl` 加轮转、
+  给语音/文件/视频加类型探测。见 [docs/plan-send-layer-split.md](docs/plan-send-layer-split.md)。
 
 ## 快速开始
 

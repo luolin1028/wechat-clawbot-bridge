@@ -66,7 +66,7 @@ double-start serve.
 ## 5. Verify
 
 ```
-python3 tests/test_contract.py   # 28 offline contract tests, must all pass
+python3 tests/test_contract.py   # 68 offline contract tests, must all pass
 ```
 
 Then ask the user to send a real message on WeChat and confirm the reply
@@ -108,6 +108,10 @@ wake dominates; wake-to-started median 16 s in production).
   cached copy of the prompt and your change never reaches newly woken
   workers (observed 2026-12-06: a prompt edit without the bump was
   ignored for a worker woken minutes later).
+- `send_replies.py` is a thin CLI over four modules that must be copied
+  with it: `send_state.py` (paths/lock/JSON/journal/identity),
+  `send_claim.py` (claim), `send_deliver.py` (send + media retry queue),
+  `send_settle.py` (settle). Copying `send_replies.py` alone breaks it.
 - Replies go through `reply_and_linger.py` (which calls
   `send_replies.py`) only — never call `bridge.py send` directly (two
   workers racing the same message both delivered it once, 2026-12-02).
