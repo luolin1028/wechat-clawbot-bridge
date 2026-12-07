@@ -23,11 +23,14 @@ SENDING = os.path.join(BRIDGE_DIR, "sending.json")
 ACKED = os.path.join(BRIDGE_DIR, "acked.json")
 
 # Per-send subprocess timeouts. Media is much slower than text: bridge.py
-# send-image/send-file/send-video can do two getuploadurl (20 s) + two CDN
-# uploads (120 s) + sendmessage (30 s), ~310 s worst case.
+# send-image/send-file/send-video can spend 60 s encrypting (openssl), then
+# two getuploadurl (20 s) + two CDN uploads (120 s) + 2 s backoff, then
+# sendmessage (30 s) -- 372 s worst case before process startup. The old
+# 360 s cap could kill the child exactly while sendmessage was in flight and
+# then report "definitely not sent", which is a duplicate on retry.
 SEND_TIMEOUT_TEXT = 180
-SEND_TIMEOUT_MEDIA = 360
-CLAIM_TTL_SECS = 420   # floor: covers one 360 s media send plus slack
+SEND_TIMEOUT_MEDIA = 420
+CLAIM_TTL_SECS = 480   # floor: covers one 420 s media send plus slack
 MAX_CLAIM_TTL_SECS = 1800  # same ceiling reply_and_linger.py uses
 
 JOURNAL = os.path.join(BRIDGE_DIR, "sending_lines.jsonl")

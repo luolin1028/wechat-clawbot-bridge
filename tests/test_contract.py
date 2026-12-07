@@ -437,6 +437,66 @@ class ConfirmedDefectRegressionTests(unittest.TestCase):
         self.assertTrue(any("send-image" in c for c in calls))
         self.assertEqual(load(self.tmp / "to_reply.json"), [])
 
+    def test_two_images_same_message_are_both_delivered(self):
+        """A second image for one message was silently dropped.
+
+        line_key/claim_key used (message_id, kind, media type) only, so the
+        second image collapsed into the first and the whole file was then
+        truncated. Both files must be sent.
+        """
+        self.seed_message("m1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "kind": "final",
+                      "image": "/tmp/a.png"})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "kind": "final",
+                      "image": "/tmp/b.png"})
+        data = self.out_json(self.run_py(
+            "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
+        self.assertEqual(data["sent"].count("m1"), 2)
+        calls = (self.tmp / "calls.jsonl").read_text().splitlines()
+        image_calls = [c for c in calls if c.startswith("send-image")]
+        self.assertEqual(len(image_calls), 2)
+        self.assertTrue(any("/tmp/a.png" in c for c in image_calls))
+        self.assertTrue(any("/tmp/b.png" in c for c in image_calls))
+        self.assertEqual(
+            (self.tmp / "replies.jsonl").read_text().strip(), "")
+        self.assertEqual(load(self.tmp / "sending.json", {}), {})
+
+    def test_identical_media_line_is_still_deduped(self):
+        """Path in the key must not turn one repeated line into two sends."""
+        self.seed_message("m1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        for _ in range(2):
+            append_jsonl(self.tmp / "replies.jsonl",
+                         {"message_id": "m1", "kind": "final",
+                          "image": "/tmp/same.png"})
+        data = self.out_json(self.run_py(
+            "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
+        self.assertEqual(data["sent"].count("m1"), 1)
+        calls = (self.tmp / "calls.jsonl").read_text().splitlines()
+        self.assertEqual(len([c for c in calls if c.startswith("send-image")]),
+                         1)
+
+    def test_http_5xx_is_unknown_4xx_is_retryable(self):
+        """A gateway 5xx may have forwarded the send; retrying duplicates."""
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        for code in (500, 502, 503, 504):
+            self.assertEqual(
+                bridge._classify_send_error(
+                    bridge.HTTPStatusError(code, "/ilink/bot/sendmessage", "")),
+                bridge.SEND_UNKNOWN)
+        for code in (400, 401, 403, 404, 408, 429):
+            self.assertEqual(
+                bridge._classify_send_error(
+                    bridge.HTTPStatusError(code, "/ilink/bot/sendmessage", "")),
+                bridge.SEND_NOT_SENT)
+        self.assertEqual(
+            bridge._classify_send_error(RuntimeError("unexpected")),
+            bridge.SEND_UNKNOWN)
+
     def test_corrupt_processed_refuses_instead_of_replaying(self):
         """An empty/truncated processed.json must fail the prepare, not
         re-queue every message in inbox.jsonl."""
@@ -780,10 +840,11 @@ class SendDurabilityTests(unittest.TestCase):
                            self.sr.claim_ttl_secs(2))
         self.assertLessEqual(self.sr.claim_ttl_secs(50),
                              self.st.MAX_CLAIM_TTL_SECS)
-        # Media is slower than text (360 s vs 180 s per line), so a batch's
+        # Media is slower than text (420 s vs 180 s per line), so a batch's
         # claim must price the two separately: two media lines can run 840 s,
-        # which the old flat 420 s TTL did not cover.
-        self.assertGreaterEqual(self.sr.claim_ttl_secs(2, 2), 2 * 360)
+        # which the old flat TTL did not cover.
+        self.assertGreaterEqual(self.sr.claim_ttl_secs(2, 2),
+                                2 * self.st.SEND_TIMEOUT_MEDIA)
         self.assertGreater(self.sr.claim_ttl_secs(2, 2),
                            self.sr.claim_ttl_secs(2, 0))
         self.assertLessEqual(self.sr.claim_ttl_secs(20, 20),
@@ -885,6 +946,106 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertIn("m14", ids)         # our own failure stays queued
         self.assertIn("m13", kept)        # still reported as pending/in flight
 
+    def test_media_timeout_covers_encrypt_upload_and_send(self):
+        """360 s was shorter than the real media worst case (372 s).
+
+        bridge.py can spend 60 s encrypting + two (20 s getuploadurl +
+        120 s upload) attempts + 2 s backoff + 30 s sendmessage. Killing
+        the child inside sendmessage used to look like "definitely not
+        sent" and resending duplicated the image.
+        """
+        import reply_and_linger  # noqa: E402
+        self.assertGreaterEqual(self.st.SEND_TIMEOUT_MEDIA, 372)
+        self.assertGreater(self.st.CLAIM_TTL_SECS,
+                           self.st.SEND_TIMEOUT_MEDIA)
+        self.assertGreaterEqual(reply_and_linger.SEND_TIMEOUT_PER_REPLY,
+                                372)
+        self.assertGreaterEqual(reply_and_linger.send_timeout_secs(1),
+                                self.st.SEND_TIMEOUT_MEDIA + 120)
+
+    def test_retry_claim_ttl_covers_whole_batch(self):
+        """All retry claims must outlive the drain that sends them."""
+        entries = [self._parked("m%d" % i)[0] for i in (1, 2, 3)]
+        claimed, skipped = self.sr.claim_media_retry_entries(entries)
+        self.assertEqual([e["message_id"] for e in claimed],
+                         ["m1", "m2", "m3"])
+        self.assertEqual(skipped, [])
+        sending = load(self.tmp / "sending.json", {})
+        ttl = self.sr.claim_ttl_secs(3, 3)
+        for claim in sending.values():
+            self.assertEqual(claim["expires_ts"] - claim["at"], ttl)
+        self.assertGreaterEqual(ttl, 3 * self.st.SEND_TIMEOUT_MEDIA)
+
+    def test_retry_entry_is_settled_immediately(self):
+        """A sent row leaves the queue before the next row is attempted."""
+        self.sr.queue_media_retry(self._parked("m1"), rc=2)
+        self.sr.queue_media_retry(self._parked("m2"), rc=2)
+        seen = {}
+
+        def send(row, contact):
+            seen[row["message_id"]] = [
+                e["message_id"] for e in self.sr.load_media_retry()]
+            return 0 if row["message_id"] == "m1" else 2
+
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m1": ("u", "t1"), "m2": ("u", "t2")}, send=send, claim=True)
+        self.assertEqual(sent, ["m1"])
+        self.assertEqual(kept, ["m2"])
+        self.assertNotIn("m1", seen["m2"])
+        remaining = self.sr.load_media_retry()
+        self.assertEqual([e["message_id"] for e in remaining], ["m2"])
+        self.assertEqual(remaining[0]["attempts"], 1)
+
+    def test_retry_claim_is_refreshed_before_each_send(self):
+        """A short batch TTL must not let later rows become claimable."""
+        import send_deliver
+        saved = send_deliver.claim_ttl_secs
+        send_deliver.claim_ttl_secs = lambda n, m=0: 10
+        try:
+            observed = []
+
+            def send(row, contact):
+                claim = self.st.load_sending(int(time.time()))[
+                    self.sr.media_retry_key(row)]
+                observed.append(claim["expires_ts"] - int(time.time()))
+                return 0
+
+            self.sr.queue_media_retry(self._parked("m1"), rc=2)
+            self.sr.queue_media_retry(self._parked("m2"), rc=2)
+            self.sr.drain_media_retry(
+                {"m1": ("u", "t1"), "m2": ("u", "t2")},
+                send=send, claim=True)
+            self.assertEqual(len(observed), 2)
+            for left in observed:
+                self.assertGreater(left, 100)   # refreshed, not the 10 s TTL
+        finally:
+            send_deliver.claim_ttl_secs = saved
+
+    def test_lost_retry_claim_is_not_sent(self):
+        """If another run took the entry over, sending would duplicate it."""
+        entry = self._parked("m9")[0]
+        with open(self.tmp / "media_retry.jsonl", "w") as f:
+            json.dump([entry], f)
+        with open(self.tmp / "sending.json", "w") as f:
+            json.dump({self.sr.media_retry_key(entry): {
+                "at": int(time.time()), "by": 999999,
+                "expires_ts": int(time.time()) + 300}}, f)
+        import send_deliver
+        saved = send_deliver.claim_media_retry_entries
+        send_deliver.claim_media_retry_entries = (
+            lambda entries: (list(entries), []))
+        calls = []
+        try:
+            sent, kept, dropped = self.sr.drain_media_retry(
+                {"m9": ("u", "t9")},
+                send=lambda row, contact: calls.append(1) or 0, claim=True)
+        finally:
+            send_deliver.claim_media_retry_entries = saved
+        self.assertEqual(calls, [])
+        self.assertEqual(sent, [])
+        self.assertEqual([e["message_id"]
+                          for e in self.sr.load_media_retry()], ["m9"])
+
     def test_media_retry_no_contact_gives_up_after_max(self):
         self.sr.queue_media_retry(self._parked("m11"), rc=2)
         for _ in range(self.st.MEDIA_RETRY_MAX_ATTEMPTS - 1):
@@ -937,7 +1098,7 @@ class SendDurabilityTests(unittest.TestCase):
 
     def test_media_queue_keeps_rows_queued_during_drain(self):
         # The drain sends without the state lock (a media send can take
-        # 360 s), so the bookkeeping path can queue a new line meanwhile.
+        # 420 s), so the bookkeeping path can queue a new line meanwhile.
         # Rewriting the file from the drain's own snapshot used to drop it.
         self.sr.queue_media_retry(self._parked("m5"), rc=2)
 

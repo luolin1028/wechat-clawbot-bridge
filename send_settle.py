@@ -63,7 +63,8 @@ def settle(claimed, sent, unknown, failed, acked_add, requeue):
         if isinstance(sending, dict):
             for r in claimed:
                 sending.pop(claim_key(r["message_id"], r["kind"],
-                                      r.get("media_cmd")), None)
+                                      r.get("media_cmd"),
+                                      r.get("media_path")), None)
             st.atomic_write(st.SENDING, sending)
         st.atomic_write(st.PROCESSED, processed)
         st.atomic_write(st.PROCESSING, processing)
@@ -100,14 +101,13 @@ def settle(claimed, sent, unknown, failed, acked_add, requeue):
                     pending.add(key)
             with open(st.REPLIES, "a") as f:
                 for r in requeue:
-                    key = (r["message_id"], r["kind"],
-                           st.MEDIA_CMD_FIELD.get(r.get("media_cmd"), "text"))
-                    if key in pending:
-                        continue
                     obj = {"message_id": r["message_id"], "kind": r["kind"],
                            "text": r["text"]}
                     if r.get("media_cmd"):
                         obj[st.MEDIA_CMD_FIELD[r["media_cmd"]]] = r["media_path"]
+                    key = line_key(obj)
+                    if key in pending:
+                        continue
                     f.write(json.dumps(obj, ensure_ascii=False) + "\n")
                     pending.add(key)
                     requeued.append(r)

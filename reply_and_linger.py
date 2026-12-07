@@ -27,7 +27,7 @@ STATE.md), so the inbox hook concluded the live worker had died and
 woke a rescue worker for a message this worker was already handling.
 
 The send timeout scales with the batch: send_replies.py is allowed up
-to 360 s per media reply, so a fixed 300 s parent timeout could kill a
+to 420 s per media reply, so a fixed 300 s parent timeout could kill a
 two-message or media batch in flight. A killed send is the worst case
 in this file: the replies were already claimed and truncated out of
 replies.jsonl, so they are gone.
@@ -57,9 +57,10 @@ MAX_BUDGET = 300
 DEFAULT_HEARTBEAT_SECS = 30
 
 # Must not be tighter than send_replies.py's own per-line timeout:
-# 180 s for text, 360 s for media (two upload attempts can take ~310 s).
+# 180 s for text, 420 s for media (encrypt 60 s + two upload attempts
+# ~280 s + sendmessage 30 s = 372 s worst case).
 SEND_TIMEOUT_BASE = 120
-SEND_TIMEOUT_PER_REPLY = 360
+SEND_TIMEOUT_PER_REPLY = 420
 SEND_TIMEOUT_CAP = 1800
 
 

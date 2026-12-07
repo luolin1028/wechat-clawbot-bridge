@@ -401,6 +401,19 @@ def headers(token=None, qr_poll=False):
     return h
 
 
+class HTTPStatusError(RuntimeError):
+    """HTTP error response with the status code kept for classification.
+
+    `send` must distinguish "the server rejected this" (4xx: safe to retry)
+    from "something upstream failed after it may have forwarded the
+    request" (5xx: delivery unknown, retrying can duplicate).
+    """
+
+    def __init__(self, status, path, body):
+        self.status = status
+        super().__init__("HTTP %s on %s: %s" % (status, path, body))
+
+
 def post(base, path, body, token=None, timeout=30, qr_poll=False):
     url = base.rstrip("/") + path
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -409,7 +422,8 @@ def post(base, path, body, token=None, timeout=30, qr_poll=False):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        raise RuntimeError("HTTP %s on %s: %s" % (e.code, path, e.read()[:300].decode("utf-8", "replace")))
+        raise HTTPStatusError(
+            e.code, path, e.read()[:300].decode("utf-8", "replace"))
 
 
 def get(base, path, token=None, timeout=40):
@@ -419,7 +433,8 @@ def get(base, path, token=None, timeout=40):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        raise RuntimeError("HTTP %s on %s: %s" % (e.code, path, e.read()[:300].decode("utf-8", "replace")))
+        raise HTTPStatusError(
+            e.code, path, e.read()[:300].decode("utf-8", "replace"))
 
 
 def load_auth():
@@ -766,12 +781,12 @@ def cmd_serve(args):
 
 # Exit codes for `bridge.py send` (consumed by send_replies.py):
 #   0 = server returned ret 0, definitely sent.
-#   2 = definitely NOT sent (explicit ret != 0, HTTP error, or the
+#   2 = definitely NOT sent (explicit ret != 0, HTTP 4xx, or the
 #       connection never established) - safe to retry.
 #   3 = delivery UNKNOWN: the request was sent but the reply was lost
 #       (e.g. the server closed the connection while we read the
-#       response). The server usually still delivers it, so do NOT
-#       blindly retry - that sends a duplicate.
+#       response, or an HTTP 5xx from a gateway). The server may still
+#       deliver it, so do NOT blindly retry - that sends a duplicate.
 SEND_OK = 0
 SEND_NOT_SENT = 2
 SEND_UNKNOWN = 3
@@ -792,10 +807,12 @@ def _classify_send_error(e):
         return SEND_UNKNOWN
     if isinstance(err, (ConnectionRefusedError, socket.gaierror)):
         return SEND_NOT_SENT
-    if isinstance(err, RuntimeError):
-        # post() raises RuntimeError for HTTP error responses: the
-        # server answered with an error status, so it did not accept.
-        return SEND_NOT_SENT
+    if isinstance(err, HTTPStatusError):
+        # 4xx (incl. 408/429): the server answered and did not accept the
+        # message, so resending cannot duplicate it. 5xx: a gateway may
+        # already have forwarded the send before failing; the only safe
+        # answer is "unknown", which is never retried.
+        return SEND_NOT_SENT if 400 <= err.status < 500 else SEND_UNKNOWN
     # Anything else: assume it may have been sent; do not duplicate.
     return SEND_UNKNOWN
 
