@@ -324,7 +324,6 @@ def _append_locked(path, line):
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
-_last_ack_spawn = 0.0
 def enqueue_ack(mid, count=1):
     """Queue one "received" ack for a whole batch.
     The ack used to be written by the inbox hook, whose floor is one 5 s
@@ -341,13 +340,13 @@ def enqueue_ack(mid, count=1):
                        attempts=2)
 def trigger_sender():
     """Fire-and-forget send_replies.py so the ack leaves now, not next tick.
-    Throttled: a burst of messages must not fork one sender per message.
+
+    No throttle: enqueue_ack is called once per poll batch, not once per
+    message, so the old 1 s window only served to drop the trigger for a
+    second batch arriving within a second. The ack then sat in
+    replies.jsonl until some later sender run. Concurrent senders are safe:
+    they claim under .state.lock and de-duplicate.
     """
-    global _last_ack_spawn
-    now = time.time()
-    if now - _last_ack_spawn < 1.0:
-        return False
-    _last_ack_spawn = now
     try:
         with open(SEND_LOG, "a", encoding="utf-8") as out:
             subprocess.Popen([sys.executable, SEND_REPLIES], cwd=BASE_DIR,
@@ -531,6 +530,60 @@ def extract_text(msg):
     return "".join(parts)
 
 
+MEDIA_PROBE = os.path.join(BASE_DIR, "media_probe.jsonl")
+MEDIA_TYPES = {3: "voice", 4: "file", 5: "video"}
+
+
+def probe_media_shape(msg, mid):
+    """Record the raw shape of a media message we cannot handle yet.
+
+    The type numbers for voice/file/video come from a code comment and were
+    never checked against a real message (docs/plan-leftover-issues.md says
+    so). Instead of guessing, the first message of each unknown type dumps
+    its type numbers and item key names here; the next real voice message
+    then settles the mapping with evidence. Key names only: no text, no
+    media bytes, no user id.
+    """
+    try:
+        mt = msg.get("message_type")
+        seen = set()
+        if os.path.exists(MEDIA_PROBE):
+            with open(MEDIA_PROBE, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        seen.add(json.loads(line).get("message_type"))
+                    except ValueError:
+                        continue
+        if mt in seen:
+            return False
+        items = [{"type": it.get("type"),
+                  "keys": sorted(k for k in it.keys() if k != "type")}
+                 for it in (msg.get("item_list") or [])]
+        rec = {"message_type": mt,
+               "guessed_kind": MEDIA_TYPES.get(mt, "unknown"),
+               "items": items, "ts": int(time.time())}
+        with open(MEDIA_PROBE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        log("media probe: message_type=%s guessed=%s items=%s"
+            % (mt, rec["guessed_kind"], items))
+        return True
+    except OSError:
+        return False
+
+
+def _from_owner(msg, owner):
+    """True only for a message from the bound user.
+
+    Fail closed: with an empty owner every sender would pass, and a message
+    whose from_user_id is missing used to pass too (the old check required
+    a non-empty from_user_id before comparing). Neither is the bound user,
+    so neither may be answered.
+    """
+    return bool(owner) and msg.get("from_user_id") == owner
+
+
 def cmd_serve(args):
     auth = load_auth()
     if not auth:
@@ -540,6 +593,13 @@ def cmd_serve(args):
     base = auth.get("baseurl") or DEFAULT_BASE
     token = auth["bot_token"]
     owner = auth.get("ilink_user_id") or ""
+    if not owner:
+        # Without ilink_user_id there is no whitelist we can enforce, and
+        # answering every sender is worse than refusing to serve.
+        log("auth.json has no ilink_user_id; refusing to serve "
+            "(only the bound user may be answered)")
+        log("exiting; code=1")
+        return 1
     state = load_json(CURSOR_FILE, {})
     cursor = state.get("get_updates_buf", "")
     seen = set(state.get("seen_ids", []))
@@ -620,7 +680,7 @@ def cmd_serve(args):
                 seen.add(mid)
                 if len(seen) > 2000:
                     seen = set(list(seen)[-1000:])
-                if owner and msg.get("from_user_id") and msg.get("from_user_id") != owner:
+                if not _from_owner(msg, owner):
                     log("ignoring message from non-owner sender")
                     continue
                 text = extract_text(msg)
@@ -642,6 +702,7 @@ def cmd_serve(args):
                 if not text.strip() and not image_paths:
                     if any((_it.get("type") in (3, 4, 5)) for _it in (msg.get("item_list") or [])):
                         log("ignoring non-image media message %s (voice/file/video not received yet)" % mid)
+                        probe_media_shape(msg, mid)
                     continue
                 entry = {
                     "message_id": mid,
@@ -912,7 +973,13 @@ def _receive_image_item(item, message_id, index):
     plain = _download_media(media, label)
     ext = _guess_image_ext(plain)
     os.makedirs(IMAGES_DIR, exist_ok=True)
-    path = os.path.join(IMAGES_DIR, "%s_%d%s" % (message_id, index, ext))
+    # message_id comes from the server: a value like "../../x" must not be
+    # able to write outside images/. Keep a readable name, drop separators
+    # and any leading dots.
+    safe_mid = str(message_id).replace("/", "_").replace("\\", "_").lstrip(".")
+    if not safe_mid:
+        safe_mid = "msg"
+    path = os.path.join(IMAGES_DIR, "%s_%d%s" % (safe_mid, index, ext))
     with open(path, "wb") as f:
         f.write(plain)
     os.chmod(path, 0o600)

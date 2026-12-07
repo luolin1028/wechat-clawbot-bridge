@@ -142,6 +142,24 @@ def load_json(path, default):
         return default
 
 
+def load_processed():
+    """Read processed.json, failing closed on corruption.
+
+    An empty or truncated processed.json used to be read as "nothing was
+    ever answered", which re-queues the whole inbox and re-answers history.
+    A missing file is a fresh install and is fine; an unreadable one is a
+    state error the hook must see as a failed prepare, not as "reply to
+    every message ever received".
+    """
+    if not os.path.exists(PROCESSED):
+        return []
+    with open(PROCESSED) as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError("processed.json is not a JSON array")
+    return data
+
+
 def atomic_write(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -158,9 +176,13 @@ def main():
     lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        processed = load_json(PROCESSED, [])
-        if not isinstance(processed, list):
-            processed = []
+        try:
+            processed = load_processed()
+        except (OSError, ValueError) as e:
+            # Do not touch any state file: replaying history is worse than
+            # staying silent until a human fixes processed.json.
+            print("prepare_reply: refusing to run: %s" % e, file=sys.stderr)
+            return 2
         processed_set = set(str(x) for x in processed)
         processing = load_json(PROCESSING, {})
         if not isinstance(processing, dict):

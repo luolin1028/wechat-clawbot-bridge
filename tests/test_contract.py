@@ -22,6 +22,10 @@ SCRIPTS = [
     "touch_processing.py",
     "mark_worker_started.py",
     "reply_and_linger.py",
+    "send_state.py",
+    "send_claim.py",
+    "send_deliver.py",
+    "send_settle.py",
     "bridge_config.json",
 ]
 
@@ -351,6 +355,138 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+PER_CMD_STUB = r'''#!/usr/bin/env python3
+import os, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else "send"
+key = "RC_" + mode.replace("-", "_").upper()
+rc = int(os.environ.get(key, "0"))
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "calls.jsonl"), "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+sys.exit(rc)
+'''
+
+
+class ConfirmedDefectRegressionTests(unittest.TestCase):
+    """Regressions for defects confirmed during the read-only review."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bridge-defect-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name in SCRIPTS:
+            shutil.copy(REPO / name, self.tmp / name)
+        (self.tmp / "bridge.py").write_text(PER_CMD_STUB, encoding="utf-8")
+        os.chmod(self.tmp / "bridge.py", 0o755)
+
+    def run_py(self, script, *args, env=None, timeout=20):
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+        return subprocess.run(
+            [sys.executable, str(self.tmp / script), *args],
+            cwd=self.tmp, capture_output=True, text=True,
+            timeout=timeout, env=run_env)
+
+    def out_json(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def seed_message(self, mid="m1"):
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": mid, "from_user_id": "u1",
+            "context_token": "t" + mid, "text": "hi", "ts": int(time.time())})
+
+    def test_mixed_media_failure_closes_message_and_parks_media(self):
+        """Text delivered + image failed: close the message and park the
+        line in media_retry.jsonl.
+
+        The previous policy kept the message open so the image stayed
+        retryable, but the hook only treats a processing mark as fresh for
+        stale_secs (120 s); after that a rescue worker recomposed the reply
+        and the text the user already had went out again, while the
+        re-queued image line had nothing to trigger it. A closed message
+        never comes back to the conversation, and the retry queue re-sends
+        that one line only.
+        """
+        self.seed_message("m1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "text": "hello"})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "image": "/tmp/x.png"})
+        data = self.out_json(self.run_py(
+            "send_replies.py",
+            env={"RC_SEND": "0", "RC_SEND_IMAGE": "2",
+                 "SEND_RETRY_SCHEDULED": "1"}))
+        self.assertEqual(data["sent"], ["m1"])
+        self.assertEqual(data["failed"], ["m1"])
+        self.assertEqual(data["media_requeued"], ["m1"])
+        self.assertIn("m1", load(self.tmp / "processed.json", []))
+        self.assertEqual(load(self.tmp / "to_reply.json", []), [])
+        self.assertEqual((self.tmp / "replies.jsonl").read_text().strip(), "")
+        parked = load(self.tmp / "media_retry.jsonl", [])
+        self.assertEqual([e["media_cmd"] for e in parked], ["send-image"])
+        self.assertEqual(parked[0]["attempts"], 0)
+
+        # A later run retries exactly that line, not the whole reply.
+        data2 = self.out_json(self.run_py(
+            "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
+        self.assertEqual(data2["media_retried"], ["m1"])
+        self.assertEqual(load(self.tmp / "media_retry.jsonl", []), [])
+        calls = (self.tmp / "calls.jsonl").read_text().splitlines()
+        self.assertTrue(any("send-image" in c for c in calls))
+        self.assertEqual(load(self.tmp / "to_reply.json"), [])
+
+    def test_corrupt_processed_refuses_instead_of_replaying(self):
+        """An empty/truncated processed.json must fail the prepare, not
+        re-queue every message in inbox.jsonl."""
+        self.seed_message("old")
+        (self.tmp / "processed.json").write_text("")
+        proc = self.run_py("prepare_reply.py")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((self.tmp / "to_reply.json").exists())
+
+    def test_owner_filter_fails_closed(self):
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        self.assertTrue(bridge._from_owner({"from_user_id": "u1"}, "u1"))
+        self.assertFalse(bridge._from_owner({"from_user_id": "u2"}, "u1"))
+        self.assertFalse(bridge._from_owner({}, "u1"))
+        self.assertFalse(bridge._from_owner({"from_user_id": "u1"}, ""))
+
+    def test_image_filename_is_sanitized(self):
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        old_images = bridge.IMAGES_DIR
+        old_download = bridge._download_media
+        try:
+            bridge.IMAGES_DIR = str(self.tmp / "images")
+            bridge._download_media = (
+                lambda media, label: b"\xff\xd8\xff" + b"0" * 16)
+            path = bridge._receive_image_item(
+                {"image_item": {"media": {}}}, "../../escape", 0)
+        finally:
+            bridge.IMAGES_DIR = old_images
+            bridge._download_media = old_download
+        base = os.path.abspath(str(self.tmp / "images")) + os.sep
+        self.assertTrue(os.path.abspath(path).startswith(base), path)
+        self.assertFalse((self.tmp / "escape_0.jpg").exists())
+
+    def test_claim_ttl_covers_media_timeout(self):
+        sys.path.insert(0, str(REPO))
+        import send_replies  # noqa: E402
+        self.assertGreater(send_replies.SEND_TIMEOUT_MEDIA,
+                           send_replies.SEND_TIMEOUT_TEXT)
+        self.assertGreater(send_replies.CLAIM_TTL_SECS,
+                           send_replies.SEND_TIMEOUT_MEDIA)
+
+    def test_linger_alive_tmp_is_per_process(self):
+        for name in ("reply_and_linger.py", "linger_watch.py"):
+            src = (REPO / name).read_text()
+            self.assertIn("os.getpid()", src, name)
+            self.assertIn(".tmp\" % (ALIVE", src, name)
+
+
 class CompileTest(unittest.TestCase):
     def test_all_scripts_compile(self):
         files = [
@@ -469,13 +605,16 @@ class ServeWritePathTests(unittest.TestCase):
         loop = src.split('for msg in resp.get("msgs") or []:', 1)[1]
         self.assertIn("_beat_if_due(last_heartbeat, hb_secs)", loop[:2000])
 
-    def test_trigger_sender_is_throttled(self):
+    def test_trigger_sender_fires_for_every_enqueue(self):
+        # Regression: the old 1 s throttle swallowed the trigger for a
+        # second ack batch arriving within a second, leaving that ack in
+        # replies.jsonl until some later sender run. enqueue_ack is per
+        # batch, so every enqueue must get a sender.
         self.bridge.SEND_LOG = str(self.tmp / "send.log")
         self.bridge.SEND_REPLIES = str(self.tmp / "noop.py")
-        Path(self.bridge.SEND_REPLIES).write_text("")
-        self.bridge._last_ack_spawn = 0.0
+        Path(self.bridge.SEND_REPLIES).write_text("import time; time.sleep(0.2)")
         self.assertTrue(self.bridge.trigger_sender())
-        self.assertFalse(self.bridge.trigger_sender())
+        self.assertTrue(self.bridge.trigger_sender())
 
 
 SLOW_STUB = r'''#!/usr/bin/env python3
@@ -592,7 +731,9 @@ class RescueLeaseTests(unittest.TestCase):
 
     # ----- durability / serve loop ------------------------------------
     def test_atomic_writes_are_fsynced(self):
-        for name in ("send_replies.py", "prepare_reply.py", "touch_processing.py"):
+        # send_replies.py is a thin CLI now: the atomic write lives in
+        # send_state.py, which every layer shares.
+        for name in ("send_state.py", "prepare_reply.py", "touch_processing.py"):
             src = (REPO / name).read_text()
             self.assertIn("os.fsync", src, name)
 
@@ -601,6 +742,323 @@ class RescueLeaseTests(unittest.TestCase):
         self.assertIn("write_retry_delay", src)
         block = src.split("if not advance_cursor:", 1)[1][:400]
         self.assertIn("time.sleep(write_retry_delay)", block)
+
+
+class SendDurabilityTests(unittest.TestCase):
+    """Claim lifetime and crash visibility in send_replies.py."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import send_replies  # noqa: E402
+        import send_state  # noqa: E402
+        self.sr = send_replies
+        self.st = send_state
+        self._saved = {n: getattr(send_state, n)
+                       for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY",
+                                 "LOCK", "SENDING", "JOURNAL_MAX_AGE_SECS",
+                                 "JOURNAL_COMPACT_MIN_LINES")}
+        send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
+        send_state.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
+        send_state.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
+        send_state.LOCK = str(self.tmp / ".state.lock")
+        send_state.SENDING = str(self.tmp / "sending.json")
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(self.sr, name, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_claim_ttl_covers_whole_batch(self):
+        # reply_and_linger.py allows 120 + 180 x n for a batch; a claim
+        # that expires mid-batch lets a later run resend it.
+        for n in (1, 2, 5, 9):
+            self.assertGreaterEqual(self.sr.claim_ttl_secs(n), 120 + 180 * n)
+        self.assertGreaterEqual(self.sr.claim_ttl_secs(1),
+                                self.st.CLAIM_TTL_SECS)
+        self.assertGreater(self.sr.claim_ttl_secs(3),
+                           self.sr.claim_ttl_secs(2))
+        self.assertLessEqual(self.sr.claim_ttl_secs(50),
+                             self.st.MAX_CLAIM_TTL_SECS)
+        # Media is slower than text (360 s vs 180 s per line), so a batch's
+        # claim must price the two separately: two media lines can run 840 s,
+        # which the old flat 420 s TTL did not cover.
+        self.assertGreaterEqual(self.sr.claim_ttl_secs(2, 2), 2 * 360)
+        self.assertGreater(self.sr.claim_ttl_secs(2, 2),
+                           self.sr.claim_ttl_secs(2, 0))
+        self.assertLessEqual(self.sr.claim_ttl_secs(20, 20),
+                             self.st.MAX_CLAIM_TTL_SECS)
+
+    def test_recover_journal_reports_dead_claim_once(self):
+        now = int(time.time())
+        self.sr.journal_append([
+            {"ckey": "m1|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": 999999,
+             "message_id": "m1", "kind": "final", "text": "hi"},
+            {"ckey": "m2|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": 999999,
+             "message_id": "m2", "kind": "final", "text": "yo"},
+            {"ckey": "m2|final|text", "state": "sent", "at": now - 900},
+        ])
+        lost = self.sr.recover_journal(now)
+        self.assertEqual([r["message_id"] for r in lost], ["m1"])
+        lines = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["message_id"], "m1")
+        # Reported once, not on every later run.
+        self.assertEqual(self.sr.recover_journal(now + 60), [])
+
+    def _parked(self, mid="m8"):
+        return [{"message_id": mid, "kind": "final",
+                 "media_cmd": "send-image", "media_path": "/tmp/%s.png" % mid,
+                 "text": ""}]
+
+    def test_media_retry_queue_merges_duplicates(self):
+        self.sr.queue_media_retry(self._parked("m9"), rc=2)
+        self.sr.queue_media_retry(self._parked("m9"), rc=-1)
+        entries = self.sr.load_media_retry()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["attempts"], 0)
+        self.assertEqual(entries[0]["last_rc"], -1)
+
+    def test_media_retry_success_clears_queue(self):
+        self.sr.queue_media_retry(self._parked("m7"), rc=2)
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m7": ("u1", "t7")}, send=lambda r, c: 0)
+        self.assertEqual(sent, ["m7"])
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped, [])
+        self.assertEqual(self.sr.load_media_retry(), [])
+
+    def test_media_retry_gives_up_visibly(self):
+        self.sr.queue_media_retry(self._parked("m8"), rc=2)
+        lookup = {"m8": ("u1", "t8")}
+        for _ in range(self.st.MEDIA_RETRY_MAX_ATTEMPTS - 1):
+            sent, kept, dropped = self.sr.drain_media_retry(
+                lookup, send=lambda r, c: 2)
+            self.assertEqual(sent, [])
+            self.assertEqual(len(kept), 1)
+        sent, kept, dropped = self.sr.drain_media_retry(
+            lookup, send=lambda r, c: 2)
+        self.assertEqual([e["message_id"] for e in dropped], ["m8"])
+        self.assertEqual(kept, [])
+        self.assertEqual(self.sr.load_media_retry(), [])
+        lines = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["state"], "media-dropped")
+
+    def test_media_retry_claim_blocks_second_sender(self):
+        """Two senders must not both retry the same parked image."""
+        self.sr.queue_media_retry(self._parked("m10"), rc=2)
+        entry = self.sr.load_media_retry()[0]
+        claimed, skipped = self.sr.claim_media_retry_entries([entry])
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(skipped, [])
+        calls = []
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m10": ("u1", "t10")},
+            send=lambda r, c: calls.append(1) or 0, claim=True)
+        self.assertEqual(calls, [])          # the live claim blocked it
+        self.assertEqual(sent, [])
+        self.assertEqual(kept, ["m10"])   # still queued, not counted as an attempt
+        self.assertEqual(self.sr.load_media_retry()[0]["attempts"], 0)
+
+    def test_busy_retry_entry_is_not_resurrected(self):
+        """A line another sender completed must not come back as a duplicate."""
+        self.sr.queue_media_retry(self._parked("m13"), rc=2)
+        self.sr.queue_media_retry(self._parked("m14"), rc=2)
+        self.sr.claim_media_retry_entries(
+            [e for e in self.sr.load_media_retry() if e["message_id"] == "m13"])
+
+        def send(row, contact):
+            if row["message_id"] == "m14":
+                # meanwhile the owner of m13 finished and removed it
+                write(self.tmp / "media_retry.jsonl",
+                      [e for e in self.sr.load_media_retry()
+                       if e["message_id"] != "m13"])
+            return 2
+
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m13": ("u", "t"), "m14": ("u", "t")}, send=send, claim=True)
+        ids = [e["message_id"] for e in self.sr.load_media_retry()]
+        self.assertNotIn("m13", ids)      # settled elsewhere: not resurrected
+        self.assertIn("m14", ids)         # our own failure stays queued
+        self.assertIn("m13", kept)        # still reported as pending/in flight
+
+    def test_media_retry_no_contact_gives_up_after_max(self):
+        self.sr.queue_media_retry(self._parked("m11"), rc=2)
+        for _ in range(self.st.MEDIA_RETRY_MAX_ATTEMPTS - 1):
+            sent, kept, dropped = self.sr.drain_media_retry(
+                {}, send=lambda r, c: 0)
+            self.assertEqual(dropped, [])
+            self.assertEqual(len(kept), 1)
+        sent, kept, dropped = self.sr.drain_media_retry({}, send=lambda r, c: 0)
+        self.assertEqual([e["message_id"] for e in dropped], ["m11"])
+        self.assertEqual(self.sr.load_media_retry(), [])
+        line = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()[-1]
+        self.assertEqual(json.loads(line)["state"], "media-dropped")
+
+    def test_only_terminal_lines_are_parked(self):
+        """A late "已收到" must never follow the answer."""
+        mixed = {"m12"}
+        self.assertTrue(self.sr.retry_parkable(
+            {"message_id": "m12", "kind": "final", "text": ""}, mixed))
+        self.assertFalse(self.sr.retry_parkable(
+            {"message_id": "m12", "kind": "ack", "text": "已收到"}, mixed))
+        self.assertFalse(self.sr.retry_parkable(
+            {"message_id": "m12", "kind": "status", "text": "..."}, mixed))
+        self.assertFalse(self.sr.retry_parkable(
+            {"message_id": "other", "kind": "final", "text": ""}, mixed))
+
+    def test_journal_compaction_keeps_unresolved_claims(self):
+        now = int(time.time())
+        rows = []
+        for i in range(10):
+            rows.append({"ckey": "old%d" % i, "state": "sent",
+                         "at": now - self.st.JOURNAL_MAX_AGE_SECS - 60})
+        rows.append({"ckey": "recent", "state": "sent", "at": now - 60})
+        rows.append({"ckey": "lost", "state": "claimed",
+                     "at": now - self.st.JOURNAL_MAX_AGE_SECS - 999,
+                     "expires_ts": now - 900, "pid": 999999})
+        rows.append({"ckey": "lost", "state": "claimed",
+                     "at": now - self.st.JOURNAL_MAX_AGE_SECS - 900,
+                     "expires_ts": now - 800, "pid": 999999})
+        self.sr.journal_append(rows)
+        self.st.JOURNAL_COMPACT_MIN_LINES, saved = 1, self.st.JOURNAL_COMPACT_MIN_LINES
+        try:
+            self.assertTrue(self.sr.compact_journal(now))
+        finally:
+            self.st.JOURNAL_COMPACT_MIN_LINES = saved
+        keys = [json.loads(l)["ckey"]
+                for l in (self.tmp / "sending_lines.jsonl").read_text().splitlines()]
+        self.assertNotIn("old0", keys)
+        self.assertIn("recent", keys)
+        self.assertEqual(keys.count("lost"), 1)
+
+    def test_media_queue_keeps_rows_queued_during_drain(self):
+        # The drain sends without the state lock (a media send can take
+        # 360 s), so the bookkeeping path can queue a new line meanwhile.
+        # Rewriting the file from the drain's own snapshot used to drop it.
+        self.sr.queue_media_retry(self._parked("m5"), rc=2)
+
+        def send(r, c):
+            self.sr.queue_media_retry(self._parked("m4"), rc=2)
+            return 0
+
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m5": ("u1", "t5")}, send=send)
+        self.assertEqual(sent, ["m5"])
+        remaining = {e["message_id"] for e in self.sr.load_media_retry()}
+        self.assertEqual(remaining, {"m4"})
+
+    def test_split_retry_rows_keeps_non_terminal_in_replies(self):
+        rows = [{"message_id": "m1", "kind": "ack", "text": "got it"},
+                {"message_id": "m1", "kind": "final", "image": "/x.png"}]
+        park, keep = self.sr.split_retry_rows(rows, {"m1"})
+        self.assertEqual([r["kind"] for r in park], ["final"])
+        self.assertEqual([r["kind"] for r in keep], ["ack"])
+
+    def test_schedule_media_retry_has_one_hop_guard(self):
+        self.sr.queue_media_retry(self._parked("m6"), rc=2)
+        saved = os.environ.get("SEND_RETRY_SCHEDULED")
+        os.environ["SEND_RETRY_SCHEDULED"] = "1"
+        try:
+            self.assertFalse(self.sr.schedule_media_retry(delay=0))
+        finally:
+            if saved is None:
+                os.environ.pop("SEND_RETRY_SCHEDULED", None)
+            else:
+                os.environ["SEND_RETRY_SCHEDULED"] = saved
+
+    def test_recover_journal_ignores_live_claim(self):
+        now = int(time.time())
+        self.sr.journal_append([
+            {"ckey": "m3|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": os.getpid(),
+             "message_id": "m3", "kind": "final", "text": "still sending"},
+        ])
+        self.assertEqual(self.sr.recover_journal(now), [])
+
+
+class IdentityAndProbeTests(unittest.TestCase):
+    """2026-12-07: pid reuse, unconfirmed rotation, media type probe."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        import send_state  # noqa: E402
+        self.bridge = bridge
+        self.st = send_state
+        self._saved = {n: getattr(send_state, n) for n in ("UNCONFIRMED",)}
+        self._saved["MEDIA_PROBE"] = bridge.MEDIA_PROBE
+        send_state.UNCONFIRMED = str(self.tmp / "unconfirmed.jsonl")
+        bridge.MEDIA_PROBE = str(self.tmp / "probe.jsonl")
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            if name == "MEDIA_PROBE":
+                self.bridge.MEDIA_PROBE = value
+            else:
+                setattr(self.st, name, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_identity_accepts_the_live_process(self):
+        ident = self.st.run_identity()
+        self.assertTrue(self.st.identity_alive(ident))
+        self.assertNotIn(ident["pid"], (0, None))
+
+    def test_identity_rejects_reused_pid(self):
+        """A live pid with a different start time is not the same run."""
+        ident = self.st.run_identity()
+        ident["start"] = (ident["start"] or 0) + 12345
+        self.assertFalse(self.st.identity_alive(ident))
+
+    def test_identity_rejects_dead_and_foreign(self):
+        ident = self.st.run_identity()
+        ident["pid"] = 999999
+        self.assertFalse(self.st.identity_alive(ident))
+        other = dict(self.st.run_identity(), host="some-other-host")
+        self.assertFalse(self.st.identity_alive(other))
+        self.assertFalse(self.st.identity_alive(None))
+
+    def test_recover_journal_uses_identity_not_bare_pid(self):
+        """The crash record survived a pid that is now alive but is not us."""
+        now = int(time.time())
+        bogus = dict(self.st.run_identity())          # our own live pid
+        bogus["start"] = (bogus["start"] or 0) + 999  # but a different run
+        self.st.journal_append([{
+            "ckey": "m20|final|text", "state": "claimed",
+            "at": now - 1000, "expires_ts": now - 500,
+            "pid": bogus["pid"], "ident": bogus,
+            "message_id": "m20", "kind": "final", "text": "x"}])
+        lost = self.st.recover_journal(now)
+        self.assertEqual([r["message_id"] for r in lost], ["m20"])
+
+    def test_unconfirmed_rotates_past_the_cap(self):
+        path = self.tmp / "unconfirmed.jsonl"
+        path.write_text("x" * (self.st.UNCONFIRMED_MAX_BYTES + 10), encoding="utf-8")
+        self.assertTrue(self.st.append_unconfirmed([{"message_id": "m21"}]))
+        self.assertTrue(Path(str(path) + ".1").exists())
+        fresh = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+        self.assertEqual([r["message_id"] for r in fresh], ["m21"])
+
+    def test_media_probe_records_each_type_once(self):
+        msg = {"message_type": 3, "message_id": "m22",
+               "item_list": [{"type": 3, "voice_item": {"media": {}},
+                              "text_item": {"text": "secret"}}],
+               "from_user_id": "u1", "context_token": "tok"}
+        self.assertTrue(self.bridge.probe_media_shape(msg, "m22"))
+        self.assertFalse(self.bridge.probe_media_shape(msg, "m22"))
+        lines = [json.loads(l) for l in
+                 (self.tmp / "probe.jsonl").read_text().splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["message_type"], 3)
+        self.assertEqual(lines[0]["items"][0]["type"], 3)
+        self.assertIn("voice_item", lines[0]["items"][0]["keys"])
+        raw = (self.tmp / "probe.jsonl").read_text()
+        self.assertNotIn("secret", raw)     # key names only, never content
+        self.assertNotIn("u1", raw)
 
 
 if __name__ == "__main__":

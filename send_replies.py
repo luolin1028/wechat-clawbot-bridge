@@ -1,335 +1,80 @@
 #!/usr/bin/env python3
-"""Send worker-composed WeChat replies and update bookkeeping (no LLM).
+"""Send worker-composed WeChat replies and update bookkeeping (thin CLI).
 
-Reads replies.jsonl (one JSON object per line). Each line is either a
-final reply {"message_id","text"} (or {"message_id","image"|"file"|
-"video": "/path"}) or a non-terminal message carrying "kind":
-  - "ack":    the "received, waking Muse" confirmation
-  - "status": a progress update while a task is running
-Lines without "kind" (or with kind "final") are terminal replies.
+The work is split into four layers (2026-12-07); this file only wires them
+together so `python3 send_replies.py` keeps working as the single entry
+point that worker prompts and hooks call:
 
-Under a file lock it claims the lines (removes them from
-replies.jsonl) so a concurrent run cannot send the same line twice,
-then sends each one via bridge.py send / send-image / send-file /
-send-video (no lock held during network calls).
+  send_state.py    paths, constants, .state.lock, atomic JSON IO, journal,
+                   process identity (pid + boot id + start time)
+  send_claim.py    claim reply lines out of replies.jsonl exactly once
+  send_deliver.py  run one send, and the media retry queue around it
+  send_settle.py   close delivered messages, release claims, re-queue the rest
 
-The claim key is (message_id, kind, media_cmd): an ack, a status update
-and the final reply for the same message are independent, while two
-runs racing the same (message, kind) cannot both deliver it. Claims go
-stale after 240 s so a crashed run never blocks a retry forever. "ack"
-is additionally deduped across runs and restarts via acked.json, so
-the user is never sent the same confirmation twice.
-
-Settlement:
-- final: exit 0 (sent) or 3 (delivery unknown, the server usually
-  still delivered it) -> mark processed, remove from processing and
-  from to_reply.json; anything else -> keep unprocessed, retry later.
-- ack/status: sent or delivery-unknown -> do NOT mark processed and do
-  NOT clear processing / to_reply (the real reply is still coming); a
-  definite failure (anything except 0/3) is re-queued in replies.jsonl
-  for the next run. A delivered ack is recorded in acked.json.
-- Any kind whose message_id is already in processed.json is skipped:
-  the final reply already went out, a late ack/status is only noise.
-
-Prints {"sent": [...], "unknown": [...], "failed": [...],
-"skipped": [...], "ack_sent": [...], "ack_failed": [...]}. The first
-four keep their old meaning (terminal replies only).
+Contract that must not change:
+- replies.jsonl is the inbound queue; claiming removes lines under the lock
+  and journals them first, so a kill can never lose them silently.
+- exit codes from bridge.py: 0 sent, 3 delivery unknown (never retried),
+  anything else not sent (retryable).
+- a message is closed only when it delivered something; anything delivered
+  is never sent again. Duplicate replies are the one forbidden outcome.
+- terminal vs non-terminal is `kind` (ack / status / final, default final).
 """
-import fcntl
 import json
 import os
-import subprocess
 import sys
-import time
 
-BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
-INBOX = os.path.join(BRIDGE_DIR, "inbox.jsonl")
-PROCESSED = os.path.join(BRIDGE_DIR, "processed.json")
-PROCESSING = os.path.join(BRIDGE_DIR, "processing.json")
-REPLIES = os.path.join(BRIDGE_DIR, "replies.jsonl")
-TO_REPLY = os.path.join(BRIDGE_DIR, "to_reply.json")
-LOCK = os.path.join(BRIDGE_DIR, ".state.lock")
-SENDING = os.path.join(BRIDGE_DIR, "sending.json")
-ACKED = os.path.join(BRIDGE_DIR, "acked.json")
-CLAIM_TTL_SECS = 240  # longer than any single send timeout (180 s)
-
-# Non-terminal kinds: sending them must never close the message.
-KIND_RANK = {"ack": 0, "status": 1, "final": 2}
-MEDIA_FIELDS = (("image", "send-image"), ("file", "send-file"),
-                ("video", "send-video"))
-MEDIA_CMD_FIELD = {"send-image": "image", "send-file": "file",
-                   "send-video": "video"}
-
-
-def claim_key(mid, kind, media_cmd):
-    return "%s|%s|%s" % (mid, kind, media_cmd or "text")
-
-
-def load_json(path, default):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
-        return default
-
-
-def atomic_write(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, ensure_ascii=False)
-        # Flush before the rename: without fsync a power cut can leave an
-        # empty or truncated .json file behind the atomic rename, and an
-        # empty processed.json replays history (every message re-answered).
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-
-
-def read_lines(path):
-    out = []
-    try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
-                    continue
-    except FileNotFoundError:
-        pass
-    return out
-
-
-def line_key(obj):
-    """(message_id, kind, media kind) for a replies.jsonl object."""
-    if not isinstance(obj, dict):
-        return None
-    mid = obj.get("message_id")
-    if mid is None:
-        return None
-    kind = obj.get("kind") or "final"
-    if kind not in KIND_RANK:
-        kind = "final"
-    for field, _cmd in MEDIA_FIELDS:
-        if obj.get(field):
-            return (str(mid), kind, field)
-    return (str(mid), kind, "text")
+import send_state as st
+from send_claim import (claim_key, claim_replies, claim_ttl_secs, line_key,
+                        load_lookup)
+from send_deliver import (claim_media_retry_entries, deliver,
+                          drain_media_retry, load_media_retry,
+                          media_retry_key, queue_media_retry,
+                          release_media_retry_entries, retry_parkable,
+                          save_media_retry_merged, schedule_media_retry,
+                          send_line, split_retry_rows)
+from send_state import (ACKED, CLAIM_TTL_SECS, INBOX, JOURNAL,
+                        JOURNAL_COMPACT_MIN_LINES, JOURNAL_MAX_AGE_SECS,
+                        LOCK, MAX_CLAIM_TTL_SECS, MEDIA_RETRY,
+                        MEDIA_RETRY_MAX_ATTEMPTS, PROCESSED, PROCESSING,
+                        REPLIES, SENDING, SEND_TIMEOUT_MEDIA,
+                        SEND_TIMEOUT_TEXT, TO_REPLY, UNCONFIRMED,
+                        compact_journal, journal_append, recover_journal)
+from send_settle import settle
 
 
 def main():
-    # Contact info lookup (reads only, no lock needed).
-    lookup = {}
-    try:
-        with open(INBOX) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    e = json.loads(line)
-                except ValueError:
-                    continue
-                mid = e.get("message_id")
-                if mid and str(mid) not in lookup:
-                    lookup[str(mid)] = (e.get("from_user_id", ""),
-                                        e.get("context_token", ""))
-    except FileNotFoundError:
-        pass
+    # Report (never resend) whatever a dead run claimed but never finished.
+    lost = recover_journal()
+    if lost:
+        sys.stderr.write("WARNING: %d reply line(s) were claimed by a run "
+                         "that never reported an outcome; see %s\n"
+                         % (len(lost), UNCONFIRMED))
+    lookup = load_lookup()
 
-    # Claim the lines under the lock: dedupe, drop already-processed,
-    # drop acks already confirmed (acked.json), drop anything another
-    # live run already claimed (sending.json), then remove claimed
-    # lines from replies.jsonl so no other run resends them.
-    claimed = []
-    skipped = []
-    lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        processed = load_json(PROCESSED, [])
-        if not isinstance(processed, list):
-            processed = []
-        processed_set = set(str(x) for x in processed)
-        acked = load_json(ACKED, [])
-        if not isinstance(acked, list):
-            acked = []
-        acked_set = set(str(x) for x in acked)
-        sending = load_json(SENDING, {})
-        if not isinstance(sending, dict):
-            sending = {}
-        now = int(time.time())
-        sending = {k: v for k, v in sending.items()
-                   if isinstance(v, dict) and isinstance(v.get("at"), int)
-                   and v["at"] > now - CLAIM_TTL_SECS}
-        seen = set()
-        for r in read_lines(REPLIES):
-            key = line_key(r)
-            if key is None:
-                continue
-            mid, kind, media_field = key
-            if key in seen:
-                continue
-            seen.add(key)
-            if mid in processed_set:
-                # Final reply already delivered; late ack/status is noise.
-                skipped.append(mid)
-                continue
-            if kind == "ack" and mid in acked_set:
-                skipped.append(mid)
-                continue
-            media_cmd = None
-            media_path = None
-            for field, cmd in MEDIA_FIELDS:
-                if r.get(field):
-                    media_cmd, media_path = cmd, r[field]
-                    break
-            ckey = claim_key(mid, kind, media_cmd)
-            if ckey in sending:
-                # Another live run is already sending this (message, kind);
-                # drop our duplicate so only one copy goes out.
-                skipped.append(mid)
-                continue
-            sending[ckey] = {"at": now, "by": os.getpid()}
-            claimed.append({"message_id": mid, "text": r.get("text", ""),
-                            "kind": kind, "media_cmd": media_cmd,
-                            "media_path": media_path})
-        atomic_write(SENDING, sending)
-        open(REPLIES, "w").close()
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+    # Parked media lines are retried before new claims: they belong to
+    # replies the user already received in part.
+    retried, retry_kept, retry_dropped = drain_media_retry(lookup, claim=True)
 
-    # Confirmations first, then status updates, then final replies.
-    claimed.sort(key=lambda r: KIND_RANK[r["kind"]])
+    claimed, skipped = claim_replies()
+    result = deliver(claimed, lookup)
+    retry_rows, _requeued = settle(claimed, result["sent"], result["unknown"],
+                                   result["failed"], result["acked_add"],
+                                   result["requeue"])
+    if retry_rows:
+        schedule_media_retry()
 
-    # Send without holding the lock. bridge.py send exit codes:
-    #   0 = definitely sent; 3 = delivery unknown (reply lost, the
-    #   server usually still delivers it) -> treat as sent, do NOT
-    #   retry (retrying duplicates the message); anything else =
-    #   definitely not sent -> failed, retry later. send-image /
-    #   send-file / send-video use the same exit-code contract.
-    sent, unknown, failed = [], [], []
-    ack_sent, ack_failed = [], []
-    acked_add = []
-    requeue = []
-    for r in claimed:
-        mid = r["message_id"]
-        kind = r["kind"]
-        contact = lookup.get(mid)
-        if not contact or not contact[0] or not contact[1]:
-            if kind == "final":
-                failed.append(mid)
-            else:
-                # No contact token: an ack/status cannot be delivered and
-                # re-queuing it would just loop forever. Drop it.
-                ack_failed.append(mid)
-            continue
-        to, token = contact
-        if r.get("media_cmd"):
-            cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), r["media_cmd"],
-                   "--to", to, "--context", token, "--file", r["media_path"]]
-        else:
-            cmd = ["python3", os.path.join(BRIDGE_DIR, "bridge.py"), "send",
-                   "--to", to, "--context", token, "--text", r["text"]]
-        try:
-            proc = subprocess.run(
-                cmd, cwd=BRIDGE_DIR, capture_output=True, text=True, timeout=180)
-            rc = proc.returncode
-        except (subprocess.SubprocessError, OSError):
-            rc = -1
-        if kind == "final":
-            if rc == 0:
-                sent.append(mid)
-            elif rc == 3:
-                unknown.append(mid)
-            else:
-                failed.append(mid)
-        else:
-            if rc in (0, 3):
-                ack_sent.append(mid)
-                if kind == "ack":
-                    # Only the "received" confirmation is permanently
-                    # deduped; status updates are allowed to repeat.
-                    acked_add.append(mid)
-            else:
-                ack_failed.append(mid)
-                requeue.append(r)
-
-    # Bookkeeping under the lock (re-read state fresh, re-check processed).
-    lock_fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        processed = load_json(PROCESSED, [])
-        if not isinstance(processed, list):
-            processed = []
-        processed_set = set(str(x) for x in processed)
-        processing = load_json(PROCESSING, {})
-        if not isinstance(processing, dict):
-            processing = {}
-        processing = {str(k): v for k, v in processing.items()}
-        for mid in sent + unknown:
-            if mid not in processed_set:
-                processed.append(mid)
-                processed_set.add(mid)
-            processing.pop(mid, None)
-        for mid in failed:
-            # Failed sends stay unprocessed; drop the in-progress mark so
-            # the next wake retries them.
-            processing.pop(mid, None)
-        # Release this run's sending claims (sent/unknown/failed alike:
-        # a failed send must be claimable again by the next run).
-        sending = load_json(SENDING, {})
-        if isinstance(sending, dict):
-            for r in claimed:
-                sending.pop(claim_key(r["message_id"], r["kind"],
-                                      r.get("media_cmd")), None)
-            atomic_write(SENDING, sending)
-        atomic_write(PROCESSED, processed)
-        atomic_write(PROCESSING, processing)
-        # Acks that were delivered (or may have been) are never sent again.
-        acked = load_json(ACKED, [])
-        if not isinstance(acked, list):
-            acked = []
-        acked_set = set(str(x) for x in acked)
-        for mid in acked_add:
-            if mid not in acked_set:
-                acked.append(mid)
-                acked_set.add(mid)
-        atomic_write(ACKED, acked)
-        # Drop sent messages from the pending task list.
-        to_reply = load_json(TO_REPLY, [])
-        if isinstance(to_reply, list):
-            remaining = [e for e in to_reply
-                         if isinstance(e, dict)
-                         and str(e.get("message_id")) not in processed_set]
-            atomic_write(TO_REPLY, remaining)
-        # Re-queue ack/status lines that definitely did not go out.
-        if requeue:
-            pending = set()
-            for obj in read_lines(REPLIES):
-                key = line_key(obj)
-                if key is not None:
-                    pending.add(key)
-            with open(REPLIES, "a") as f:
-                for r in requeue:
-                    key = (r["message_id"], r["kind"],
-                           MEDIA_CMD_FIELD.get(r.get("media_cmd"), "text"))
-                    if key in pending:
-                        continue
-                    obj = {"message_id": r["message_id"], "kind": r["kind"],
-                           "text": r["text"]}
-                    if r.get("media_cmd"):
-                        obj[MEDIA_CMD_FIELD[r["media_cmd"]]] = r["media_path"]
-                    f.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                    pending.add(key)
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
-
-    print(json.dumps({"sent": sent, "unknown": unknown,
-                      "failed": failed, "skipped": skipped,
-                      "ack_sent": ack_sent, "ack_failed": ack_failed},
+    print(json.dumps({"sent": result["sent"], "unknown": result["unknown"],
+                      "failed": result["failed"], "skipped": skipped,
+                      "ack_sent": result["ack_sent"],
+                      "ack_failed": result["ack_failed"],
+                      "unconfirmed": [r.get("message_id") for r in lost],
+                      "media_retried": retried,
+                      "media_retry_pending": retry_kept,
+                      "media_dropped": [e.get("message_id")
+                                        for e in retry_dropped],
+                      "media_requeued": [r["message_id"]
+                                         for r in retry_rows]},
                      ensure_ascii=False))
     return 0
 
