@@ -396,16 +396,18 @@ notifications are sent directly by the main agent via
   A batch of two or more could outlive its own claim, and a later run that
   met the same (message, kind) would no longer treat it as claimed. Claims
   now carry `expires_ts` from `claim_ttl_secs(n)` (floor 240, ceiling 1800).
-- **Crash loss is now visible, not silent.** Claiming truncates
-  `replies.jsonl`, so a process killed mid-send (machine swaps ~every 2 h,
-  kills by PID) left the claimed lines nowhere. Every claim is appended to
-  `sending_lines.jsonl` (fsync) before the truncation, each send appends its
-  outcome, and `recover_journal()` copies claims whose pid is gone and whose
-  TTL passed into `unconfirmed_sends.jsonl` plus a stderr warning. They are
-  not re-sent on purpose: after a crash a finished send and an interrupted
-  one are indistinguishable, and a duplicate reply is worse than a logged
-  loss. **This is the remaining exactly-once gap; closing it needs a
-  server-side idempotency key, which iLink does not expose.**
+- **Crash loss is now visible, not silent.** Claiming rewrites
+  `replies.jsonl` (only claimed/processed lines leave; a line held by
+  another live run stays on disk), so a process killed mid-send (machine
+  swaps ~every 2 h, kills by PID) left the claimed lines nowhere. Every
+  claim is appended to `sending_lines.jsonl` (fsync) before the rewrite,
+  each send appends its outcome, and `recover_journal()` copies claims
+  whose pid is gone and whose TTL passed into `unconfirmed_sends.jsonl`
+  plus a stderr warning. They are not re-sent on purpose: after a crash a
+  finished send and an interrupted one are indistinguishable, and a
+  duplicate reply is worse than a logged loss. **This is the remaining
+  exactly-once gap; closing it needs a server-side idempotency key, which
+  iLink does not expose.**
 
 ### Mixed-failure policy 2026-12-06 19:0x CST (decided, was ambiguous)
 
