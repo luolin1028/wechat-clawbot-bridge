@@ -326,6 +326,60 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(data["ack_sent"], [])
         self.assertEqual(data["skipped"], ["a4"])
 
+    def test_send_refuses_corrupt_processed(self):
+        """A corrupt processed.json must abort the send run untouched."""
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "x1", "text": "hi"})
+        (self.tmp / "processed.json").write_text("{broken")
+        before = (self.tmp / "processed.json").read_bytes()
+        proc = self.run_py("send_replies.py")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual((self.tmp / "processed.json").read_bytes(), before)
+        self.assertEqual(len((self.tmp / "replies.jsonl")
+                             .read_text().splitlines()), 1)
+        self.assertFalse((self.tmp / "send_calls.jsonl").exists())
+
+    def test_no_contact_final_is_parked_then_reported(self):
+        """No contact must not silently vanish: park, count, then report."""
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "ghost", "text": "hi"})
+        for _ in range(4):
+            self.out_json(self.run_py("send_replies.py"))
+        self.assertFalse((self.tmp / "send_calls.jsonl").exists())
+        self.assertEqual(load(self.tmp / "media_retry.jsonl", []), [])
+        last = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()[-1]
+        rec = json.loads(last)
+        self.assertEqual(rec["message_id"], "ghost")
+        self.assertEqual(rec["state"], "dropped-no-contact")
+        self.assertEqual(rec["attempts"], 3)
+
+    def test_hook_stays_silent_when_prepare_refuses_corrupt_state(self):
+        home = self.tmp / "home"
+        bdir = home / "workspace" / "wechat-clawbot-bridge"
+        bdir.mkdir(parents=True)
+        shutil.copy(REPO / "prepare_reply.py", bdir)
+        shutil.copy(REPO / "bridge_config.json", bdir)
+        (bdir / "inbox.jsonl").write_text(json.dumps({
+            "message_id": "h1", "from_user_id": "u",
+            "context_token": "t", "text": "hi", "ts": 1}))
+        (bdir / "processed.json").write_text("{broken")
+        runtime = self.tmp / "hook_runtime.sh"
+        runtime.write_text(
+            "log() { :; }\n"
+            "silent() { printf 'SILENT:%s\\n' \"$1\"; exit 0; }\n"
+            "hook_state_get() { echo '{}'; }\n"
+            "hook_state_set() { :; }\n"
+            "wake() { printf 'WAKE:%s\\n' \"$1\"; }\n")
+        env = os.environ.copy()
+        env["HOME"] = str(home)
+        env["HATCH_HOOK_RUNTIME"] = str(runtime)
+        proc = subprocess.run(
+            ["bash", str(REPO / "hooks" / "wechat-clawbot-inbox.sh")],
+            capture_output=True, text=True, timeout=15, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("SILENT:", proc.stdout)
+        self.assertNotIn("WAKE:", proc.stdout)
+
     def test_concurrent_final_sends_once(self):
         self.seed_message("c1")
         self.out_json(self.run_py("prepare_reply.py"))
@@ -436,6 +490,79 @@ class ConfirmedDefectRegressionTests(unittest.TestCase):
         calls = (self.tmp / "calls.jsonl").read_text().splitlines()
         self.assertTrue(any("send-image" in c for c in calls))
         self.assertEqual(load(self.tmp / "to_reply.json"), [])
+
+    def test_two_images_same_message_are_both_delivered(self):
+        """A second image for one message was silently dropped.
+
+        line_key/claim_key used (message_id, kind, media type) only, so the
+        second image collapsed into the first and the whole file was then
+        truncated. Both files must be sent.
+        """
+        self.seed_message("m1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "kind": "final",
+                      "image": "/tmp/a.png"})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "kind": "final",
+                      "image": "/tmp/b.png"})
+        data = self.out_json(self.run_py(
+            "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
+        self.assertEqual(data["sent"].count("m1"), 2)
+        calls = (self.tmp / "calls.jsonl").read_text().splitlines()
+        image_calls = [c for c in calls if c.startswith("send-image")]
+        self.assertEqual(len(image_calls), 2)
+        self.assertTrue(any("/tmp/a.png" in c for c in image_calls))
+        self.assertTrue(any("/tmp/b.png" in c for c in image_calls))
+        self.assertEqual(
+            (self.tmp / "replies.jsonl").read_text().strip(), "")
+        self.assertEqual(load(self.tmp / "sending.json", {}), {})
+
+    def test_identical_media_line_is_still_deduped(self):
+        """Path in the key must not turn one repeated line into two sends."""
+        self.seed_message("m1")
+        self.out_json(self.run_py("prepare_reply.py"))
+        for _ in range(2):
+            append_jsonl(self.tmp / "replies.jsonl",
+                         {"message_id": "m1", "kind": "final",
+                          "image": "/tmp/same.png"})
+        data = self.out_json(self.run_py(
+            "send_replies.py", env={"RC_SEND_IMAGE": "0"}))
+        self.assertEqual(data["sent"].count("m1"), 1)
+        calls = (self.tmp / "calls.jsonl").read_text().splitlines()
+        self.assertEqual(len([c for c in calls if c.startswith("send-image")]),
+                         1)
+
+    def test_http_classification_408_unknown_502_503_retryable(self):
+        """408 is unknown (a gateway may have forwarded it); 502/503 are
+        retryable (a refusing gateway/origin almost never processed the
+        send, and closing them as unknown silently drops the reply on the
+        most common transient failure). 500/504 stay unknown: the origin
+        may already have run the handler when it failed."""
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        for code in (500, 504):
+            self.assertEqual(
+                bridge._classify_send_error(
+                    bridge.HTTPStatusError(code, "/ilink/bot/sendmessage", "")),
+                bridge.SEND_UNKNOWN)
+        for code in (400, 401, 403, 404, 429):
+            self.assertEqual(
+                bridge._classify_send_error(
+                    bridge.HTTPStatusError(code, "/ilink/bot/sendmessage", "")),
+                bridge.SEND_NOT_SENT)
+        self.assertEqual(
+            bridge._classify_send_error(
+                bridge.HTTPStatusError(408, "/ilink/bot/sendmessage", "")),
+            bridge.SEND_UNKNOWN)
+        for code in (502, 503):
+            self.assertEqual(
+                bridge._classify_send_error(
+                    bridge.HTTPStatusError(code, "/ilink/bot/sendmessage", "")),
+                bridge.SEND_NOT_SENT)
+        self.assertEqual(
+            bridge._classify_send_error(RuntimeError("unexpected")),
+            bridge.SEND_UNKNOWN)
 
     def test_corrupt_processed_refuses_instead_of_replaying(self):
         """An empty/truncated processed.json must fail the prepare, not
@@ -757,12 +884,19 @@ class SendDurabilityTests(unittest.TestCase):
         self._saved = {n: getattr(send_state, n)
                        for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY",
                                  "LOCK", "SENDING", "JOURNAL_MAX_AGE_SECS",
-                                 "JOURNAL_COMPACT_MIN_LINES")}
+                                 "JOURNAL_COMPACT_MIN_LINES", "REPLIES",
+                                 "PROCESSED", "PROCESSING", "TO_REPLY",
+                                 "ACKED")}
         send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
         send_state.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
         send_state.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
         send_state.LOCK = str(self.tmp / ".state.lock")
         send_state.SENDING = str(self.tmp / "sending.json")
+        send_state.REPLIES = str(self.tmp / "replies.jsonl")
+        send_state.PROCESSED = str(self.tmp / "processed.json")
+        send_state.PROCESSING = str(self.tmp / "processing.json")
+        send_state.TO_REPLY = str(self.tmp / "to_reply.json")
+        send_state.ACKED = str(self.tmp / "acked.json")
 
     def tearDown(self):
         for name, value in self._saved.items():
@@ -780,10 +914,11 @@ class SendDurabilityTests(unittest.TestCase):
                            self.sr.claim_ttl_secs(2))
         self.assertLessEqual(self.sr.claim_ttl_secs(50),
                              self.st.MAX_CLAIM_TTL_SECS)
-        # Media is slower than text (360 s vs 180 s per line), so a batch's
+        # Media is slower than text (420 s vs 180 s per line), so a batch's
         # claim must price the two separately: two media lines can run 840 s,
-        # which the old flat 420 s TTL did not cover.
-        self.assertGreaterEqual(self.sr.claim_ttl_secs(2, 2), 2 * 360)
+        # which the old flat TTL did not cover.
+        self.assertGreaterEqual(self.sr.claim_ttl_secs(2, 2),
+                                2 * self.st.SEND_TIMEOUT_MEDIA)
         self.assertGreater(self.sr.claim_ttl_secs(2, 2),
                            self.sr.claim_ttl_secs(2, 0))
         self.assertLessEqual(self.sr.claim_ttl_secs(20, 20),
@@ -885,6 +1020,106 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertIn("m14", ids)         # our own failure stays queued
         self.assertIn("m13", kept)        # still reported as pending/in flight
 
+    def test_media_timeout_covers_encrypt_upload_and_send(self):
+        """360 s was shorter than the real media worst case (372 s).
+
+        bridge.py can spend 60 s encrypting + two (20 s getuploadurl +
+        120 s upload) attempts + 2 s backoff + 30 s sendmessage. Killing
+        the child inside sendmessage used to look like "definitely not
+        sent" and resending duplicated the image.
+        """
+        import reply_and_linger  # noqa: E402
+        self.assertGreaterEqual(self.st.SEND_TIMEOUT_MEDIA, 372)
+        self.assertGreater(self.st.CLAIM_TTL_SECS,
+                           self.st.SEND_TIMEOUT_MEDIA)
+        self.assertGreaterEqual(reply_and_linger.SEND_TIMEOUT_PER_REPLY,
+                                372)
+        self.assertGreaterEqual(reply_and_linger.send_timeout_secs(1),
+                                self.st.SEND_TIMEOUT_MEDIA + 120)
+
+    def test_retry_claim_ttl_covers_whole_batch(self):
+        """All retry claims must outlive the drain that sends them."""
+        entries = [self._parked("m%d" % i)[0] for i in (1, 2, 3)]
+        claimed, skipped = self.sr.claim_media_retry_entries(entries)
+        self.assertEqual([e["message_id"] for e in claimed],
+                         ["m1", "m2", "m3"])
+        self.assertEqual(skipped, [])
+        sending = load(self.tmp / "sending.json", {})
+        ttl = self.sr.claim_ttl_secs(3, 3)
+        for claim in sending.values():
+            self.assertEqual(claim["expires_ts"] - claim["at"], ttl)
+        self.assertGreaterEqual(ttl, 3 * self.st.SEND_TIMEOUT_MEDIA)
+
+    def test_retry_entry_is_settled_immediately(self):
+        """A sent row leaves the queue before the next row is attempted."""
+        self.sr.queue_media_retry(self._parked("m1"), rc=2)
+        self.sr.queue_media_retry(self._parked("m2"), rc=2)
+        seen = {}
+
+        def send(row, contact):
+            seen[row["message_id"]] = [
+                e["message_id"] for e in self.sr.load_media_retry()]
+            return 0 if row["message_id"] == "m1" else 2
+
+        sent, kept, dropped = self.sr.drain_media_retry(
+            {"m1": ("u", "t1"), "m2": ("u", "t2")}, send=send, claim=True)
+        self.assertEqual(sent, ["m1"])
+        self.assertEqual(kept, ["m2"])
+        self.assertNotIn("m1", seen["m2"])
+        remaining = self.sr.load_media_retry()
+        self.assertEqual([e["message_id"] for e in remaining], ["m2"])
+        self.assertEqual(remaining[0]["attempts"], 1)
+
+    def test_retry_claim_is_refreshed_before_each_send(self):
+        """A short batch TTL must not let later rows become claimable."""
+        import send_deliver
+        saved = send_deliver.claim_ttl_secs
+        send_deliver.claim_ttl_secs = lambda n, m=0: 10
+        try:
+            observed = []
+
+            def send(row, contact):
+                claim = self.st.load_sending(int(time.time()))[
+                    self.sr.media_retry_key(row)]
+                observed.append(claim["expires_ts"] - int(time.time()))
+                return 0
+
+            self.sr.queue_media_retry(self._parked("m1"), rc=2)
+            self.sr.queue_media_retry(self._parked("m2"), rc=2)
+            self.sr.drain_media_retry(
+                {"m1": ("u", "t1"), "m2": ("u", "t2")},
+                send=send, claim=True)
+            self.assertEqual(len(observed), 2)
+            for left in observed:
+                self.assertGreater(left, 100)   # refreshed, not the 10 s TTL
+        finally:
+            send_deliver.claim_ttl_secs = saved
+
+    def test_lost_retry_claim_is_not_sent(self):
+        """If another run took the entry over, sending would duplicate it."""
+        entry = self._parked("m9")[0]
+        with open(self.tmp / "media_retry.jsonl", "w") as f:
+            json.dump([entry], f)
+        with open(self.tmp / "sending.json", "w") as f:
+            json.dump({self.sr.media_retry_key(entry): {
+                "at": int(time.time()), "by": 999999,
+                "expires_ts": int(time.time()) + 300}}, f)
+        import send_deliver
+        saved = send_deliver.claim_media_retry_entries
+        send_deliver.claim_media_retry_entries = (
+            lambda entries: (list(entries), []))
+        calls = []
+        try:
+            sent, kept, dropped = self.sr.drain_media_retry(
+                {"m9": ("u", "t9")},
+                send=lambda row, contact: calls.append(1) or 0, claim=True)
+        finally:
+            send_deliver.claim_media_retry_entries = saved
+        self.assertEqual(calls, [])
+        self.assertEqual(sent, [])
+        self.assertEqual([e["message_id"]
+                          for e in self.sr.load_media_retry()], ["m9"])
+
     def test_media_retry_no_contact_gives_up_after_max(self):
         self.sr.queue_media_retry(self._parked("m11"), rc=2)
         for _ in range(self.st.MEDIA_RETRY_MAX_ATTEMPTS - 1):
@@ -896,7 +1131,9 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertEqual([e["message_id"] for e in dropped], ["m11"])
         self.assertEqual(self.sr.load_media_retry(), [])
         line = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()[-1]
-        self.assertEqual(json.loads(line)["state"], "media-dropped")
+        rec = json.loads(line)
+        self.assertEqual(rec["state"], "dropped-no-contact")
+        self.assertEqual(rec["attempts"], self.st.MEDIA_RETRY_MAX_ATTEMPTS)
 
     def test_only_terminal_lines_are_parked(self):
         """A late "已收到" must never follow the answer."""
@@ -937,7 +1174,7 @@ class SendDurabilityTests(unittest.TestCase):
 
     def test_media_queue_keeps_rows_queued_during_drain(self):
         # The drain sends without the state lock (a media send can take
-        # 360 s), so the bookkeeping path can queue a new line meanwhile.
+        # 420 s), so the bookkeeping path can queue a new line meanwhile.
         # Rewriting the file from the drain's own snapshot used to drop it.
         self.sr.queue_media_retry(self._parked("m5"), rc=2)
 
@@ -978,6 +1215,128 @@ class SendDurabilityTests(unittest.TestCase):
              "message_id": "m3", "kind": "final", "text": "still sending"},
         ])
         self.assertEqual(self.sr.recover_journal(now), [])
+
+    # ----- loss hardening (2026-12-07) ----------------------------------
+    def test_journal_failure_leaves_replies_and_sending_untouched(self):
+        """No durable claim record means no claim, no truncation, no rollback."""
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "j1", "text": "hi"})
+        now = int(time.time())
+        write(self.tmp / "sending.json",
+              {"old|final|text": {"at": now, "by": 1,
+                                  "expires_ts": now + 600}})
+        before = (self.tmp / "sending.json").read_bytes()
+        orig = self.st.journal_append
+        self.st.journal_append = lambda rows: False
+        self.addCleanup(setattr, self.st, "journal_append", orig)
+        claimed, skipped = self.sr.claim_replies()
+        self.assertEqual(claimed, [])
+        lines = (self.tmp / "replies.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["message_id"], "j1")
+        self.assertEqual((self.tmp / "sending.json").read_bytes(), before)
+
+    def test_line_claimed_elsewhere_stays_in_replies(self):
+        """A claim held by another live run must survive this pass.
+
+        Clearing the whole file here was the crash window: if this run died
+        after claiming but before sending, the next run swept the still
+        unsent line away.
+        """
+        now = int(time.time())
+        held = self.sr.claim_key("held", "final", None)
+        write(self.tmp / "sending.json",
+              {held: {"at": now, "by": 999999, "expires_ts": now + 600}})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "held", "text": "old"})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "free", "text": "new"})
+        claimed, skipped = self.sr.claim_replies()
+        self.assertEqual([c["message_id"] for c in claimed], ["free"])
+        self.assertIn("held", skipped)
+        rows = [json.loads(line) for line in
+                (self.tmp / "replies.jsonl").read_text().splitlines()]
+        self.assertEqual([r["message_id"] for r in rows], ["held"])
+        sending = load(self.tmp / "sending.json", {})
+        self.assertIn("free|final|text", sending)
+        self.assertIn(held, sending)
+
+    def test_corrupt_processed_claim_refuses_without_touching_state(self):
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "c1", "text": "hi"})
+        (self.tmp / "processed.json").write_text("{broken")
+        claimed, skipped = self.sr.claim_replies()
+        self.assertEqual(claimed, [])
+        self.assertEqual(len((self.tmp / "replies.jsonl")
+                             .read_text().splitlines()), 1)
+        self.assertFalse((self.tmp / "sending.json").exists())
+        with self.assertRaises(self.st.StateCorrupt):
+            self.st.load_processed()
+
+    def test_corrupt_processed_settle_does_not_overwrite(self):
+        (self.tmp / "processed.json").write_text("{broken")
+        before = (self.tmp / "processed.json").read_bytes()
+        with self.assertRaises(self.st.StateCorrupt):
+            self.sr.settle([], [], [], [], [], [])
+        self.assertEqual((self.tmp / "processed.json").read_bytes(), before)
+
+    def test_settle_lands_durable_queues_before_processed(self):
+        calls = []
+        orig_write = self.st.atomic_write
+        orig_lines = self.st.atomic_write_lines
+
+        def record_write(path, data):
+            calls.append(path)
+            return orig_write(path, data)
+
+        def record_lines(path, rows):
+            calls.append(path)
+            return orig_lines(path, rows)
+
+        self.st.atomic_write = record_write
+        self.st.atomic_write_lines = record_lines
+        self.addCleanup(setattr, self.st, "atomic_write", orig_write)
+        self.addCleanup(setattr, self.st, "atomic_write_lines", orig_lines)
+        mixed = {"message_id": "mix", "kind": "final",
+                 "media_cmd": "send-image", "media_path": "/x.png",
+                 "text": "", "ckey": "mix|final|send-image"}
+        pure = {"message_id": "pure", "kind": "final", "media_cmd": None,
+                "media_path": None, "text": "hi",
+                "ckey": "pure|final|text"}
+        retry, requeued = self.sr.settle(
+            [mixed, pure], ["mix"], [], ["mix", "pure"], [],
+            [mixed, pure])
+        self.assertEqual([r["message_id"] for r in retry], ["mix"])
+        self.assertEqual([r["message_id"] for r in requeued], ["pure"])
+        processed_at = calls.index(self.st.PROCESSED)
+        self.assertLess(calls.index(self.st.MEDIA_RETRY), processed_at)
+        self.assertLess(calls.index(self.st.REPLIES), processed_at)
+
+    def test_atomic_write_lines_is_fsynced(self):
+        calls = []
+        orig = os.fsync
+        os.fsync = lambda fd: calls.append(fd)
+        self.addCleanup(setattr, os, "fsync", orig)
+        path = self.tmp / "lines.jsonl"
+        self.st.atomic_write_lines(str(path), [{"a": 1}])
+        self.assertTrue(calls)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(rows, [{"a": 1}])
+
+    def test_no_contact_final_line_is_parked_not_dropped(self):
+        claimed = [{"message_id": "nc", "kind": "final", "text": "hi",
+                    "media_cmd": None, "media_path": None,
+                    "ckey": "nc|final|text"}]
+        result = self.sr.deliver(claimed, {})
+        self.assertEqual([r["message_id"] for r in result["no_contact"]],
+                         ["nc"])
+        self.sr.settle(claimed, [], [], result["failed"], [],
+                       result["requeue"],
+                       no_contact=result["no_contact"])
+        entries = self.sr.load_media_retry()
+        self.assertEqual([e["message_id"] for e in entries], ["nc"])
+        self.assertEqual(entries[0]["attempts"], 0)
+        self.assertFalse((self.tmp / "replies.jsonl").exists())
 
 
 class IdentityAndProbeTests(unittest.TestCase):
@@ -1059,6 +1418,144 @@ class IdentityAndProbeTests(unittest.TestCase):
         raw = (self.tmp / "probe.jsonl").read_text()
         self.assertNotIn("secret", raw)     # key names only, never content
         self.assertNotIn("u1", raw)
+
+
+class RetryQueueSelfContainedTests(unittest.TestCase):
+    """2026-12-07: a parked media line must survive inbox compaction."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        import send_state  # noqa: E402
+        import send_claim  # noqa: E402
+        import send_deliver  # noqa: E402
+        self.bridge, self.st = bridge, send_state
+        self.sc, self.sd = send_claim, send_deliver
+        self._saved = {}
+        for mod, names in (
+            (bridge, ["INBOX_FILE", "PROCESSED_FILE", "INBOX_OLD", "LOG_FILE",
+                      "STATE_LOCK", "MEDIA_RETRY_FILE", "TO_REPLY_FILE",
+                      "SENDING_FILE", "IMAGES_DIR"]),
+            (send_state, ["INBOX", "PROCESSED", "PROCESSING", "REPLIES",
+                          "TO_REPLY", "LOCK", "SENDING", "ACKED", "JOURNAL",
+                          "UNCONFIRMED", "MEDIA_RETRY"]),
+        ):
+            for n in names:
+                self._saved[(mod.__name__, n)] = getattr(mod, n)
+                setattr(mod, n, str(self.tmp / getattr(mod, n).split("/")[-1]))
+        for n in ("INBOX_COMPACT_MIN_LINES", "IMAGES_TTL_DAYS"):
+            self._saved[("bridge", n)] = getattr(bridge, n)
+        bridge.INBOX_COMPACT_MIN_LINES = 1   # archive from the very first row
+        bridge.IMAGES_TTL_DAYS = 7
+
+    def tearDown(self):
+        for (mod_name, n), value in self._saved.items():
+            mod = sys.modules[mod_name]
+            setattr(mod, n, value)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _seed_closed_message_with_parked_media(self):
+        now = int(time.time())
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": "m9", "from_user_id": "u1",
+            "context_token": "tok9", "text": "发张图", "ts": now})
+        write(self.tmp / "processed.json", ["m9"])
+
+        write(self.tmp / "sending.json", [])
+        self.sd.queue_media_retry(
+            [{"message_id": "m9", "kind": "final", "media_cmd": "send-image",
+              "media_path": "/tmp/m9.png", "text": ""}],
+            rc=2, lookup={"m9": ("u1", "tok9")})
+
+    def test_parked_entry_carries_the_recipient(self):
+        self._seed_closed_message_with_parked_media()
+        entry = self.sd.load_media_retry()[0]
+        self.assertEqual(entry["to_user_id"], "u1")
+        self.assertEqual(entry["context_token"], "tok9")
+
+    def test_retry_still_works_after_inbox_is_archived(self):
+        """The bug: compaction removed the only place the retry read the
+        recipient from, so the parked image died after 3 attempts."""
+        self._seed_closed_message_with_parked_media()
+        self.assertEqual(self.bridge.compact_inbox(), 0)   # protected row stays
+        calls = []
+        sent, kept, dropped = self.sd.drain_media_retry(
+            self.sc.load_lookup(),
+            send=lambda r, c: calls.append(c) or 0)
+        self.assertEqual(sent, ["m9"])
+        self.assertEqual(calls, [("u1", "tok9")])
+        self.assertEqual(self.sd.load_media_retry(), [])
+
+    def test_fallback_to_stored_contact_when_row_is_gone(self):
+        self._seed_closed_message_with_parked_media()
+        (self.tmp / "inbox.jsonl").write_text("", encoding="utf-8")  # archived anyway
+        calls = []
+        sent, kept, dropped = self.sd.drain_media_retry(
+            {}, send=lambda r, c: calls.append(c) or 0)
+        self.assertEqual(sent, ["m9"])
+        self.assertEqual(calls, [("u1", "tok9")])
+
+    def test_clean_images_keeps_referenced_file(self):
+        imgs = str(self.tmp / "images")
+        self.bridge.IMAGES_DIR = imgs
+        os.makedirs(imgs, exist_ok=True)
+        old_img = os.path.join(self.bridge.IMAGES_DIR, "m9_0.jpg")
+        old_other = os.path.join(self.bridge.IMAGES_DIR, "gone_0.jpg")
+        for f in (old_img, old_other):
+            open(f, "wb").write(b"x")
+            os.utime(f, (time.time() - 30 * 86400,) * 2)
+        write(self.tmp / "to_reply.json",
+              [{"message_id": "m9", "image_paths": [old_img]}])
+        removed = self.bridge.clean_images()
+        self.assertEqual(removed, 1)
+        self.assertTrue(os.path.exists(old_img))     # still referenced
+        self.assertFalse(os.path.exists(old_other))  # genuinely old
+
+    def test_unrelated_processed_rows_are_still_archived(self):
+        self._seed_closed_message_with_parked_media()
+        append_jsonl(self.tmp / "inbox.jsonl", {
+            "message_id": "other", "from_user_id": "u1",
+            "context_token": "tokO", "text": "旧消息", "ts": 1})
+        write(self.tmp / "processed.json", ["m9", "other"])
+        self.assertEqual(self.bridge.compact_inbox(), 1)
+        left = [json.loads(l)["message_id"]
+                for l in (self.tmp / "inbox.jsonl").read_text().splitlines() if l.strip()]
+        self.assertEqual(left, ["m9"])
+class ServeClockTests(unittest.TestCase):
+    """2026-12-07: serve.log must be UTC no matter how serve was started."""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        self.bridge = bridge
+        self._tz = os.environ.get("TZ")
+        self._tm = time.tzname
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+        self.assertEqual(time.tzname, self._tm)
+
+    def test_force_utc_logging_switches_the_process(self):
+        self.bridge.force_utc_logging()
+        self.assertEqual(time.strftime("%z"), "+0000")
+        self.assertIn(time.tzname[0], ("UTC", "GMT"))
+
+    def test_cmd_serve_sets_utc_before_any_log(self):
+        src = (REPO / "bridge.py").read_text()
+        body = src.split("def cmd_serve(args):", 1)[1]
+        head = body.split("log(", 1)[0]      # everything up to the first log call
+        self.assertIn("force_utc_logging()", head,
+                      "cmd_serve must force UTC before its first log line")
+
+    def test_watchdog_fails_closed_on_future_timestamp(self):
+        src = (REPO / "hooks" / "wechat-clawbot-serve.sh").read_text()
+        self.assertIn("hb_epoch > now + 120", src)
+        self.assertIn("treating as stale", src)
 
 
 if __name__ == "__main__":
