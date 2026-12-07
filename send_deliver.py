@@ -15,6 +15,7 @@ import sys
 import time
 
 import send_state as st
+from send_claim import claim_ttl_secs
 
 
 def retry_parkable(row, mixed):
@@ -59,13 +60,19 @@ def load_media_retry():
     entries = st.load_json(st.MEDIA_RETRY, [])
     return entries if isinstance(entries, list) else []
 
-def queue_media_retry(rows, rc=None):
+def queue_media_retry(rows, rc=None, lookup=None):
     """Park a composed line that failed *after* part of the reply went out.
 
     It must not go back into replies.jsonl: that file means "this message
     still needs an answer", so re-queuing there makes the next worker
     compose the whole reply again and the delivered part is repeated. The
     retry queue is send-only: same line, no new composition, no hooks.
+
+    The entry also carries the recipient (to_user_id / context_token) taken
+    from `lookup`. A parked line belongs to a message that is already
+    closed, so its inbox row is exactly the kind of row inbox compaction
+    archives; without this copy the retry finds no recipient, burns its
+    three attempts and drops the image (reproduced 2026-12-07).
     """
     entries = load_media_retry()
     index = {}
@@ -84,6 +91,10 @@ def queue_media_retry(rows, rc=None):
                  "first_ts": now}
             entries.append(e)
             index[key] = e
+        contact = (lookup or {}).get(str(r["message_id"]))
+        if contact and contact[0] and contact[1]:
+            e["to_user_id"] = contact[0]
+            e["context_token"] = contact[1]
         e["last_rc"] = rc
         e["last_ts"] = now
     st.atomic_write(st.MEDIA_RETRY, entries)
@@ -117,6 +128,13 @@ def drain_media_retry(lookup, send=None, claim=False):
     Returns (sent_ids, kept_ids, dropped). A dropped line is appended to
     unconfirmed_sends.jsonl and named on stderr: the user got the rest of
     the reply, this part never arrived, and we say so instead of looping.
+
+    Each entry is settled on disk immediately after its own send (removed
+    when done, counters updated when retryable), not at the end of the
+    batch. The old end-of-run rewrite left already-sent rows claimable on
+    disk for the whole drain; once their claim expired a concurrent sender
+    could re-send the same image. The claim is also refreshed right before
+    every send so it always covers that one 420 s send.
     """
     send = send or send_line
     entries = load_media_retry()
@@ -126,14 +144,12 @@ def drain_media_retry(lookup, send=None, claim=False):
     if claim:
         entries, busy = claim_media_retry_entries(entries)
     sent_ids, kept, dropped = [], [], []
-    settled = []
+    no_contact_dropped = []
     # Lines another live run is retrying stay queued without counting an
     # attempt: nothing was tried, and counting would burn the 3-attempt
-    # budget on a race. They must NOT go into `kept`: that list is the merge
-    # input, so re-listing an entry the owner has already sent and removed
-    # from disk would put it back and the next drain would send the same
-    # image twice (2026-12-06, reproduced). Report them, leave the disk
-    # record alone.
+    # budget on a race. They must NOT go into `kept`: that list is only for
+    # entries this run handled, and re-writing a row the owner already
+    # removed would put it back (duplicate image).
     busy_ids = [str(e["message_id"]) for e in busy]
     for e in entries:
         if not isinstance(e, dict) or not e.get("message_id"):
@@ -141,36 +157,51 @@ def drain_media_retry(lookup, send=None, claim=False):
         mid = str(e["message_id"])
         contact = lookup.get(mid)
         if not contact or not contact[0] or not contact[1]:
+            # The inbox row may already be archived (this message was closed
+            # on purpose): fall back to the recipient stored with the entry.
+            stored = (e.get("to_user_id"), e.get("context_token"))
+            if stored[0] and stored[1]:
+                contact = stored
+        if not contact or not contact[0] or not contact[1]:
             # Same cap as a failed send: an entry whose contact never
             # appears used to be kept forever, so the queue and the file
             # grew without bound and every run retried it.
             e["attempts"] = int(e.get("attempts") or 0) + 1
+            e["last_ts"] = int(time.time())
             if e["attempts"] >= st.MEDIA_RETRY_MAX_ATTEMPTS:
                 dropped.append(e)
-                settled.append(_queue_key(e))
+                no_contact_dropped.append(e)
+                settle_media_retry_entry(e, remove=True, release=claim)
             else:
                 kept.append(e)
+                settle_media_retry_entry(e, remove=False, release=claim)
+            continue
+        if claim and not refresh_media_retry_claim(e):
+            # The batch claim expired and another run took this entry over.
+            # Sending now would deliver it twice; leave it to the owner.
             continue
         rc = send(e, contact)
         st.journal_append([{"ckey": "%s|retry" % mid, "at": int(time.time()),
                          "state": {0: "sent", 3: "unknown"}.get(rc, "failed")}])
         if rc in (0, 3):
             sent_ids.append(mid)
-            settled.append(_queue_key(e))
+            settle_media_retry_entry(e, remove=True, release=claim)
             continue
         e["attempts"] = int(e.get("attempts") or 0) + 1
         e["last_rc"] = rc
         e["last_ts"] = int(time.time())
         if e["attempts"] >= st.MEDIA_RETRY_MAX_ATTEMPTS:
             dropped.append(e)
-            settled.append(_queue_key(e))
+            settle_media_retry_entry(e, remove=True, release=claim)
         else:
             kept.append(e)
-    save_media_retry_merged(kept, settled)
-    if claim and entries:
-        release_media_retry_entries(entries)
+            settle_media_retry_entry(e, remove=False, release=claim)
     if dropped:
-        st.append_unconfirmed([dict(e, state="media-dropped") for e in dropped])
+        lost_ids = {str(e.get("message_id")) for e in no_contact_dropped}
+        st.append_unconfirmed([
+            dict(e, state="dropped-no-contact"
+                 if str(e.get("message_id")) in lost_ids else "media-dropped")
+            for e in dropped])
         sys.stderr.write("WARNING: %d media line(s) never went out after %d "
                          "attempts; see %s\n"
                          % (len(dropped), st.MEDIA_RETRY_MAX_ATTEMPTS,
@@ -208,12 +239,18 @@ def claim_media_retry_entries(entries):
     reply_and_linger and the 90 s scheduled retry, or a serve-triggered ack
     sender) both drain the queue and both send the same image: the one
     outcome this project forbids.
+
+    The TTL covers the whole batch (same per-batch pricing as replies), and
+    drain_media_retry refreshes it before each individual send, so a slow
+    first image can never let later entries become claimable mid-batch.
     """
     claimed, skipped = [], []
     with st.state_lock():
         now = int(time.time())
         sending = st.load_sending(now)
-        expires = now + st.SEND_TIMEOUT_MEDIA + 120
+        media = sum(1 for e in entries
+                    if isinstance(e, dict) and e.get("media_cmd"))
+        expires = now + claim_ttl_secs(len(entries), media)
         for e in entries:
             if not isinstance(e, dict) or not e.get("message_id"):
                 continue
@@ -228,37 +265,49 @@ def claim_media_retry_entries(entries):
     return claimed, skipped
 
 
-def release_media_retry_entries(entries):
-    """Release retry claims so a failed line can be attempted again."""
-    with st.state_lock():
-        sending = st.load_json(st.SENDING, {})
-        if isinstance(sending, dict):
-            for e in entries:
-                if isinstance(e, dict) and e.get("message_id"):
-                    sending.pop(media_retry_key(e), None)
-            st.atomic_write(st.SENDING, sending)
+def refresh_media_retry_claim(entry):
+    """Extend this entry's claim right before sending it.
 
-
-def save_media_retry_merged(kept, settled):
-    """Rewrite the retry queue under the lock, merging concurrent adds.
-
-    The drain runs outside any lock and can spend up to SEND_TIMEOUT_MEDIA
-    seconds sending; a plain rewrite at the end would drop whatever another
-    process queued meanwhile. Merge by claim key: keep everything now on
-    disk that this run did not settle, and apply this run's counters.
+    Returns False when the claim is gone or owned by another process: the
+    batch TTL ran out during an earlier slow send and someone else may
+    already be retrying this line, so sending it here would duplicate.
     """
-    settled = set(settled)
+    ckey = media_retry_key(entry)
     with st.state_lock():
-        merged = {}
+        now = int(time.time())
+        sending = st.load_sending(now)
+        cur = sending.get(ckey)
+        if not isinstance(cur, dict) or cur.get("by") != os.getpid():
+            return False
+        cur["expires_ts"] = now + st.SEND_TIMEOUT_MEDIA + 120
+        st.atomic_write(st.SENDING, sending)
+        return True
+
+
+def settle_media_retry_entry(entry, remove, release=True):
+    """Write one entry's outcome back immediately, under the state lock.
+
+    `remove=True` deletes the row (sent / unknown / dropped); otherwise the
+    row's updated attempts/last_rc are stored. The claim is released in the
+    same lock so a failed line becomes retryable at once instead of at the
+    end of a batch that may run for many minutes.
+    """
+    key = _queue_key(entry)
+    with st.state_lock():
+        out = []
         for e in load_media_retry():
-            if isinstance(e, dict) and e.get("message_id"):
-                merged[_queue_key(e)] = e
-        for e in kept:
-            if isinstance(e, dict) and e.get("message_id"):
-                merged[_queue_key(e)] = e
-        for key in settled:
-            merged.pop(key, None)
-        st.atomic_write(st.MEDIA_RETRY, list(merged.values()))
+            if not isinstance(e, dict) or not e.get("message_id"):
+                continue
+            if _queue_key(e) == key:
+                if not remove:
+                    out.append(entry)
+                continue
+            out.append(e)
+        st.atomic_write(st.MEDIA_RETRY, out)
+        if release:
+            sending = st.load_sending(int(time.time()))
+            sending.pop(media_retry_key(entry), None)
+            st.atomic_write(st.SENDING, sending)
 
 
 def deliver(claimed, lookup):
@@ -266,7 +315,7 @@ def deliver(claimed, lookup):
     claimed.sort(key=lambda r: st.KIND_RANK[r["kind"]])
     sent, unknown, failed = [], [], []
     ack_sent, ack_failed = [], []
-    acked_add, requeue = [], []
+    acked_add, requeue, no_contact = [], [], []
     for r in claimed:
         mid = r["message_id"]
         kind = r["kind"]
@@ -278,7 +327,10 @@ def deliver(claimed, lookup):
             st.journal_append([{"ckey": r.get("ckey"), "at": int(time.time()),
                                 "state": "dropped-no-contact"}])
             if kind == "final":
+                # The line itself is parked in the retry queue by settle so
+                # the miss is counted and surfaced instead of vanishing.
                 failed.append(mid)
+                no_contact.append(r)
             else:
                 ack_failed.append(mid)
             continue
@@ -303,4 +355,5 @@ def deliver(claimed, lookup):
                 requeue.append(r)
     return {"sent": sent, "unknown": unknown, "failed": failed,
             "ack_sent": ack_sent, "ack_failed": ack_failed,
-            "acked_add": acked_add, "requeue": requeue}
+            "acked_add": acked_add, "requeue": requeue,
+            "no_contact": no_contact}
