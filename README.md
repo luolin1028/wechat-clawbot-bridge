@@ -6,6 +6,8 @@
 
 协议：腾讯官方 openclaw-weixin（iLink），见 [Tencent/openclaw-weixin](https://github.com/Tencent/openclaw-weixin)。发图/正在输入部分参考了 [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge)。
 
+依赖：bridge 本身纯标准库；收发图/文件/视频额外需要 `openssl` CLI 做 AES-128-ECB（缺 `openssl` 时文字仍可用，媒体收发会失败）。
+
 > **一句话安装**：把这句话发给你的 Muse：帮我用 wechat-clawbot-bridge 把微信接进来：https://github.com/luolin1028/wechat-clawbot-bridge
 >
 > Muse 会按仓库里的 [AGENTS.md](AGENTS.md) 自己装好，你只需要扫一次二维码。
@@ -21,7 +23,7 @@
 - 发文字、发图/文件/视频（getuploadurl + AES-128-ECB + CDN 上传）
 - 防重复发送：跨进程 `sending.json` 认领 + 发送出口 0/2/3 契约（0 已发、2 确定未发可重试、3 送达未知不重试）
 - serve 直接以后台进程跑，由 1 分钟守望 cron 监督（进程没了或 2 分钟没心跳就拉起；2026-12-06 改用此方案——systemd 单元放 `/etc`，机器换机即被清掉），旧 hook 看门狗已停用
-- 超时常量集中在 `bridge_config.json`（`stale_secs` 120、`worker_touch_secs` 60、`serve_heartbeat_secs` 60、`linger_heartbeat_secs` 30），`prepare_reply.py`、hook、心跳共用，不再各写各的
+- 超时/认领/重试常量集中在 `bridge_config.json`（`stale_secs` 120、`worker_touch_secs` 60、`serve_heartbeat_secs` 60、`linger_heartbeat_secs` 30；以及 `send_timeout_text_secs` 180、`send_timeout_media_secs` 360、`claim_ttl_secs` 420、`max_claim_ttl_secs` 1800、`media_retry_max_attempts` 3、`media_retry_delay_secs` 90、`log_max_bytes`、`inbox_compact_min_lines`、`images_ttl_days`），`prepare_reply.py`、hook、心跳、发送层共用，不再各写各的
 
 ## 架构
 
@@ -50,6 +52,12 @@
 - `fix/rescue-lease-and-send-durability`（基于 `fix/leftover-issues`）：心跳租约（`--for`）修长调用被
   误判、`reply_and_linger.py` 后台心跳与按批次发送超时、三处原子写补 fsync、serve 写失败独立退避、
   linger 交接失败回落唤醒。方案与验证见 [docs/plan-rescue-lease.md](docs/plan-rescue-lease.md)。
+- `fix/retry-queue-self-contained`（基于 `review/optimizations-batch1`）：汇总评审三个并行分支，
+  并修掉「inbox 归档把媒体重试的联系人一起搬走」——重试条目自带收件人，归档跳过仍被引用的行。
+  见 [docs/plan-review-20261207-branches.md](docs/plan-review-20261207-branches.md)。
+- `fix/serve-clock-invariant`（基于 `main`）：serve 日志时区改为进程内强制 UTC，看门狗对
+  “未来时间戳”fail-closed，避免换一种方式启动后监督静默失效。见
+  [docs/plan-serve-clock-invariant.md](docs/plan-serve-clock-invariant.md)。
 - `fix/media-retry-claim-and-journal`（基于 `fix/leftover-issues` 顶端）：给媒体重试队列补认领（防止两个
   发送进程重发同一张图）、无联系人条目改为 3 次上限、ack/status 不再进重试队列、journal 定期压缩。
   方案与验证见 [docs/plan-media-retry-hardening.md](docs/plan-media-retry-hardening.md)。
@@ -66,6 +74,14 @@ python3 bridge.py serve        # 长轮询收消息
 ```
 
 再配一个 hook（见 `hooks/`）：`wechat-clawbot-inbox`（收消息唤醒 worker）；`wechat-clawbot-serve`（serve 看门狗）已停用，监督交给 1 分钟守望 cron。worker prompt 在 `hooks/wechat-clawbot-inbox.json` 里。
+
+日常维护（建议每日 cron 一次）：
+
+```bash
+python3 bridge.py maintain   # 归档已处理的 inbox 行到 inbox.old.jsonl，清理过期图片
+```
+
+`bridge.py serve` 启动时也会自动跑一次 `maintain`。注意只归档已在 `processed.json` 里的行，未处理行一律保留。
 
 ## 实测性能（2026-12-02–12-06，北京时间）
 
