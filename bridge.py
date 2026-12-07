@@ -618,7 +618,10 @@ def cmd_serve(args):
     _sd_notify("STATUS=serving owner=%s" % (owner or "any"))
     log("serving; owner=%s pid=%d" % (owner, os.getpid()))
     hb_secs = _cfg_int("serve_heartbeat_secs", DEFAULT_HEARTBEAT_SECS)
-    ack_immediate = _cfg_bool("ack_immediate", True)
+    # Default false, matching bridge_config.json and README/AGENTS ("a
+    # confirmation on every message is noise"). This used to default True,
+    # so a missing or corrupt config silently turned the ack back on.
+    ack_immediate = _cfg_bool("ack_immediate", False)
     # Backoff for "client-side write failed, retry this batch". Separate from
     # the poll backoff: a full disk must not turn into a hot loop of
     # getUpdates calls that re-deliver the same batch dozens of times a second.
@@ -1223,7 +1226,6 @@ def cmd_send(args):
 
 def cmd_status(args):
     auth = load_auth()
-    inbox = load_json(INBOX_FILE, None)
     n_inbox = 0
     if os.path.exists(INBOX_FILE):
         with open(INBOX_FILE, encoding="utf-8") as f:

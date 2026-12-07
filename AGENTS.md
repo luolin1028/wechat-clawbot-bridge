@@ -76,7 +76,7 @@ wake dominates; wake-to-started median 16 s in production).
 ## 6. Behavior notes (do not change without the user)
 
 - `bridge_config.json` is the single source of truth for timeouts
-  (`stale_secs` 240, `worker_touch_secs` 60, `serve_heartbeat_secs` 60,
+  (`stale_secs` 120, `worker_touch_secs` 60, `serve_heartbeat_secs` 60,
   `linger_heartbeat_secs` 30) and for `ack_immediate` (default false:
   the user decided a confirmation on every message is noise; set true
   and restart serve to enable one batched ack per batch).
