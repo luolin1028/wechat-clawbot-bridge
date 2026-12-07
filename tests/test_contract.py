@@ -1061,5 +1061,41 @@ class IdentityAndProbeTests(unittest.TestCase):
         self.assertNotIn("u1", raw)
 
 
+class ServeClockTests(unittest.TestCase):
+    """2026-12-07: serve.log must be UTC no matter how serve was started."""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO))
+        import bridge  # noqa: E402
+        self.bridge = bridge
+        self._tz = os.environ.get("TZ")
+        self._tm = time.tzname
+
+    def tearDown(self):
+        if self._tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+        self.assertEqual(time.tzname, self._tm)
+
+    def test_force_utc_logging_switches_the_process(self):
+        self.bridge.force_utc_logging()
+        self.assertEqual(time.strftime("%z"), "+0000")
+        self.assertIn(time.tzname[0], ("UTC", "GMT"))
+
+    def test_cmd_serve_sets_utc_before_any_log(self):
+        src = (REPO / "bridge.py").read_text()
+        body = src.split("def cmd_serve(args):", 1)[1]
+        head = body.split("log(", 1)[0]      # everything up to the first log call
+        self.assertIn("force_utc_logging()", head,
+                      "cmd_serve must force UTC before its first log line")
+
+    def test_watchdog_fails_closed_on_future_timestamp(self):
+        src = (REPO / "hooks" / "wechat-clawbot-serve.sh").read_text()
+        self.assertIn("hb_epoch > now + 120", src)
+        self.assertIn("treating as stale", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

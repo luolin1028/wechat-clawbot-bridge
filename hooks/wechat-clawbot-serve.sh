@@ -30,7 +30,13 @@ if [[ -n "${serve_pid:-}" ]]; then
     hb_ts="$(printf '%s' "$last_hb" | cut -c1-19)"
     hb_epoch="$(date -d "$hb_ts" +%s 2>/dev/null || echo 0)"
     now="$(date +%s)"
-    if (( now - hb_epoch < STALE_SECS )); then
+    # A timestamp in the future can only mean the line was written in local
+    # time while this script parses UTC. Calling that "fresh" would blind the
+    # watchdog until the next restart, so fail closed and say why: the
+    # restart then writes UTC and the mismatch heals itself.
+    if (( hb_epoch > now + 120 )); then
+      log "heartbeat timestamp is in the future (TZ mismatch?); treating as stale" '{}'
+    elif (( now - hb_epoch < STALE_SECS )); then
       silent "serve running, heartbeat fresh" "$(jq -cn --argjson pid "$serve_pid" '{serve:"running",pid:$pid}')"
     fi
   else
@@ -43,7 +49,9 @@ if [[ -n "${serve_pid:-}" ]]; then
       start_ts="$(printf '%s' "$start_line" | cut -c1-19)"
       start_epoch="$(date -d "$start_ts" +%s 2>/dev/null || echo 0)"
       now="$(date +%s)"
-      if (( now - start_epoch < STALE_SECS )); then
+      if (( start_epoch > now + 120 )); then
+        log "serve start timestamp is in the future (TZ mismatch?)" '{}'
+      elif (( now - start_epoch < STALE_SECS )); then
         silent "serve starting, no heartbeat yet" "$(jq -cn --argjson pid "$serve_pid" '{serve:"starting",pid:$pid}')"
       fi
     fi

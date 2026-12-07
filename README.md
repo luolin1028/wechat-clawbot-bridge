@@ -50,6 +50,9 @@
 - `fix/rescue-lease-and-send-durability`（基于 `fix/leftover-issues`）：心跳租约（`--for`）修长调用被
   误判、`reply_and_linger.py` 后台心跳与按批次发送超时、三处原子写补 fsync、serve 写失败独立退避、
   linger 交接失败回落唤醒。方案与验证见 [docs/plan-rescue-lease.md](docs/plan-rescue-lease.md)。
+- `fix/serve-clock-invariant`（基于 `main`）：serve 日志时区改为进程内强制 UTC，看门狗对
+  “未来时间戳”fail-closed，避免换一种方式启动后监督静默失效。见
+  [docs/plan-serve-clock-invariant.md](docs/plan-serve-clock-invariant.md)。
 - `fix/media-retry-claim-and-journal`（基于 `fix/leftover-issues` 顶端）：给媒体重试队列补认领（防止两个
   发送进程重发同一张图）、无联系人条目改为 3 次上限、ack/status 不再进重试队列、journal 定期压缩。
   方案与验证见 [docs/plan-media-retry-hardening.md](docs/plan-media-retry-hardening.md)。

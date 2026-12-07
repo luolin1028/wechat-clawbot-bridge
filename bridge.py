@@ -82,6 +82,23 @@ def _cfg_int(key, default):
 stop_requested = False
 
 
+def force_utc_logging():
+    """Write log timestamps in UTC no matter how serve was started.
+
+    The watchdog parses serve.log as UTC. Relying on the launch command to
+    carry TZ=UTC is fragile: a manual start, a different supervisor or the
+    systemd unit omits it, serve then writes local time (+8 h), the
+    watchdog sees a heartbeat "in the future" and either never reports a
+    stale serve or kills a healthy one. Setting it in-process makes the
+    invariant hold for every entry point.
+    """
+    os.environ["TZ"] = "UTC"
+    try:
+        time.tzset()
+    except AttributeError:      # non-POSIX platform: nothing to do
+        pass
+
+
 def log(msg):
     line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
     print(line, flush=True)
@@ -585,6 +602,8 @@ def _from_owner(msg, owner):
 
 
 def cmd_serve(args):
+    # Before any log line: serve.log timestamps must be UTC for the watchdog.
+    force_utc_logging()
     auth = load_auth()
     if not auth:
         log("not logged in; run bridge.py login first")
@@ -1251,6 +1270,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login", help="fetch a bind QR code")
     w = sub.add_parser("wait-login", help="poll QR status until confirmed")
+
     w.add_argument("--verify-code", default="")
     sub.add_parser("serve", help="long-poll inbound messages into inbox.jsonl")
     s = sub.add_parser("send", help="send one text reply")
