@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Settle layer: close what was delivered, keep what was not.
+
+Split out of send_replies.py (2026-12-07). One lock, one pass over the
+state files: mark delivered messages processed, release this run's claims,
+record acks, drop finished tasks from to_reply.json, park the unsent half
+of a mixed failure in the retry queue, and put everything else back in
+replies.jsonl so the next worker round can retry it.
+
+The rule this layer exists to enforce: a message is closed only when it
+delivered something, and nothing that was delivered is ever sent again.
+"""
+import json
+
+import send_state as st
+from send_deliver import (queue_media_retry,
+                          split_retry_rows)
+
+from send_claim import claim_key, line_key
+
+
+def settle(claimed, sent, unknown, failed, acked_add, requeue):
+    """Apply one run's outcome; returns (retry_rows, requeued_rows)."""
+    retry_rows = []
+    with st.state_lock():
+        processed = st.load_json(st.PROCESSED, [])
+        if not isinstance(processed, list):
+            processed = []
+        processed_set = set(str(x) for x in processed)
+        processing = st.load_json(st.PROCESSING, {})
+        if not isinstance(processing, dict):
+            processing = {}
+        processing = {str(k): v for k, v in processing.items()}
+        # A message is only closed when *every* terminal line for it was
+        # delivered. If its text went out but its image did not (or vice
+        # versa), marking it processed would drop the failed part forever,
+        # because every later run skips a message id in processed.json.
+        failed_set = set(failed)
+        delivered_any = set(sent + unknown)  # at least one terminal line out
+        # Close every message that delivered *something*. Leaving a mixed
+        # failure unprocessed lost twice: the hook only counts a processing
+        # mark as fresh for stale_secs, so a rescue worker came back with a
+        # full recompose and the text the user already had went out again;
+        # meanwhile the re-queued media line sat in replies.jsonl with
+        # nothing to trigger it. A closed message never touches the
+        # conversation again; its unsent line goes to the retry queue,
+        # which only re-sends that exact line.
+        closed = set(delivered_any)
+        mixed = failed_set & delivered_any
+        pure_failed = failed_set - delivered_any
+        for mid in closed:
+            if mid not in processed_set:
+                processed.append(mid)
+                processed_set.add(mid)
+            processing.pop(mid, None)
+        for mid in pure_failed:
+            # Nothing went out: drop the in-progress mark so the next wake
+            # composes the whole reply again from replies.jsonl.
+            processing.pop(mid, None)
+        # Release this run's sending claims (sent/unknown/failed alike:
+        # a failed send must be claimable again by the next run).
+        sending = st.load_json(st.SENDING, {})
+        if isinstance(sending, dict):
+            for r in claimed:
+                sending.pop(claim_key(r["message_id"], r["kind"],
+                                      r.get("media_cmd")), None)
+            st.atomic_write(st.SENDING, sending)
+        st.atomic_write(st.PROCESSED, processed)
+        st.atomic_write(st.PROCESSING, processing)
+        # Acks that were delivered (or may have been) are never sent again.
+        acked = st.load_json(st.ACKED, [])
+        if not isinstance(acked, list):
+            acked = []
+        acked_set = set(str(x) for x in acked)
+        for mid in acked_add:
+            if mid not in acked_set:
+                acked.append(mid)
+                acked_set.add(mid)
+        st.atomic_write(st.ACKED, acked)
+        # Drop sent messages from the pending task list.
+        to_reply = st.load_json(st.TO_REPLY, [])
+        if isinstance(to_reply, list):
+            remaining = [e for e in to_reply
+                         if isinstance(e, dict)
+                         and str(e.get("message_id")) not in processed_set]
+            st.atomic_write(st.TO_REPLY, remaining)
+        # A mixed failure must not go back into replies.jsonl (that means
+        # "still needs an answer" and would re-compose the delivered part);
+        # it goes to the retry queue only.
+        retry_rows, requeue = split_retry_rows(requeue, mixed)
+        if retry_rows:
+            queue_media_retry(retry_rows)
+        # Re-queue everything else that definitely did not go out.
+        requeued = []
+        if requeue:
+            pending = set()
+            for obj in st.read_lines(st.REPLIES):
+                key = line_key(obj)
+                if key is not None:
+                    pending.add(key)
+            with open(st.REPLIES, "a") as f:
+                for r in requeue:
+                    key = (r["message_id"], r["kind"],
+                           st.MEDIA_CMD_FIELD.get(r.get("media_cmd"), "text"))
+                    if key in pending:
+                        continue
+                    obj = {"message_id": r["message_id"], "kind": r["kind"],
+                           "text": r["text"]}
+                    if r.get("media_cmd"):
+                        obj[st.MEDIA_CMD_FIELD[r["media_cmd"]]] = r["media_path"]
+                    f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                    pending.add(key)
+                    requeued.append(r)
+    return retry_rows, requeued

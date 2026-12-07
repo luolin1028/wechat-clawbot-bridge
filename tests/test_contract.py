@@ -22,6 +22,10 @@ SCRIPTS = [
     "touch_processing.py",
     "mark_worker_started.py",
     "reply_and_linger.py",
+    "send_state.py",
+    "send_claim.py",
+    "send_deliver.py",
+    "send_settle.py",
     "bridge_config.json",
 ]
 
@@ -727,7 +731,9 @@ class RescueLeaseTests(unittest.TestCase):
 
     # ----- durability / serve loop ------------------------------------
     def test_atomic_writes_are_fsynced(self):
-        for name in ("send_replies.py", "prepare_reply.py", "touch_processing.py"):
+        # send_replies.py is a thin CLI now: the atomic write lives in
+        # send_state.py, which every layer shares.
+        for name in ("send_state.py", "prepare_reply.py", "touch_processing.py"):
             src = (REPO / name).read_text()
             self.assertIn("os.fsync", src, name)
 
@@ -745,15 +751,18 @@ class SendDurabilityTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         sys.path.insert(0, str(REPO))
         import send_replies  # noqa: E402
+        import send_state  # noqa: E402
         self.sr = send_replies
-        self._saved = {n: getattr(send_replies, n)
+        self.st = send_state
+        self._saved = {n: getattr(send_state, n)
                        for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY",
-                                 "LOCK", "SENDING")}
-        send_replies.JOURNAL = str(self.tmp / "sending_lines.jsonl")
-        send_replies.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
-        send_replies.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
-        send_replies.LOCK = str(self.tmp / ".state.lock")
-        send_replies.SENDING = str(self.tmp / "sending.json")
+                                 "LOCK", "SENDING", "JOURNAL_MAX_AGE_SECS",
+                                 "JOURNAL_COMPACT_MIN_LINES")}
+        send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
+        send_state.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
+        send_state.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
+        send_state.LOCK = str(self.tmp / ".state.lock")
+        send_state.SENDING = str(self.tmp / "sending.json")
 
     def tearDown(self):
         for name, value in self._saved.items():
@@ -766,11 +775,11 @@ class SendDurabilityTests(unittest.TestCase):
         for n in (1, 2, 5, 9):
             self.assertGreaterEqual(self.sr.claim_ttl_secs(n), 120 + 180 * n)
         self.assertGreaterEqual(self.sr.claim_ttl_secs(1),
-                                self.sr.CLAIM_TTL_SECS)
+                                self.st.CLAIM_TTL_SECS)
         self.assertGreater(self.sr.claim_ttl_secs(3),
                            self.sr.claim_ttl_secs(2))
         self.assertLessEqual(self.sr.claim_ttl_secs(50),
-                             self.sr.MAX_CLAIM_TTL_SECS)
+                             self.st.MAX_CLAIM_TTL_SECS)
         # Media is slower than text (360 s vs 180 s per line), so a batch's
         # claim must price the two separately: two media lines can run 840 s,
         # which the old flat 420 s TTL did not cover.
@@ -778,7 +787,7 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertGreater(self.sr.claim_ttl_secs(2, 2),
                            self.sr.claim_ttl_secs(2, 0))
         self.assertLessEqual(self.sr.claim_ttl_secs(20, 20),
-                             self.sr.MAX_CLAIM_TTL_SECS)
+                             self.st.MAX_CLAIM_TTL_SECS)
 
     def test_recover_journal_reports_dead_claim_once(self):
         now = int(time.time())
@@ -824,7 +833,7 @@ class SendDurabilityTests(unittest.TestCase):
     def test_media_retry_gives_up_visibly(self):
         self.sr.queue_media_retry(self._parked("m8"), rc=2)
         lookup = {"m8": ("u1", "t8")}
-        for _ in range(self.sr.MEDIA_RETRY_MAX_ATTEMPTS - 1):
+        for _ in range(self.st.MEDIA_RETRY_MAX_ATTEMPTS - 1):
             sent, kept, dropped = self.sr.drain_media_retry(
                 lookup, send=lambda r, c: 2)
             self.assertEqual(sent, [])
@@ -878,7 +887,7 @@ class SendDurabilityTests(unittest.TestCase):
 
     def test_media_retry_no_contact_gives_up_after_max(self):
         self.sr.queue_media_retry(self._parked("m11"), rc=2)
-        for _ in range(self.sr.MEDIA_RETRY_MAX_ATTEMPTS - 1):
+        for _ in range(self.st.MEDIA_RETRY_MAX_ATTEMPTS - 1):
             sent, kept, dropped = self.sr.drain_media_retry(
                 {}, send=lambda r, c: 0)
             self.assertEqual(dropped, [])
@@ -906,20 +915,20 @@ class SendDurabilityTests(unittest.TestCase):
         rows = []
         for i in range(10):
             rows.append({"ckey": "old%d" % i, "state": "sent",
-                         "at": now - self.sr.JOURNAL_MAX_AGE_SECS - 60})
+                         "at": now - self.st.JOURNAL_MAX_AGE_SECS - 60})
         rows.append({"ckey": "recent", "state": "sent", "at": now - 60})
         rows.append({"ckey": "lost", "state": "claimed",
-                     "at": now - self.sr.JOURNAL_MAX_AGE_SECS - 999,
+                     "at": now - self.st.JOURNAL_MAX_AGE_SECS - 999,
                      "expires_ts": now - 900, "pid": 999999})
         rows.append({"ckey": "lost", "state": "claimed",
-                     "at": now - self.sr.JOURNAL_MAX_AGE_SECS - 900,
+                     "at": now - self.st.JOURNAL_MAX_AGE_SECS - 900,
                      "expires_ts": now - 800, "pid": 999999})
         self.sr.journal_append(rows)
-        self.sr.JOURNAL_COMPACT_MIN_LINES, saved = 1, self.sr.JOURNAL_COMPACT_MIN_LINES
+        self.st.JOURNAL_COMPACT_MIN_LINES, saved = 1, self.st.JOURNAL_COMPACT_MIN_LINES
         try:
             self.assertTrue(self.sr.compact_journal(now))
         finally:
-            self.sr.JOURNAL_COMPACT_MIN_LINES = saved
+            self.st.JOURNAL_COMPACT_MIN_LINES = saved
         keys = [json.loads(l)["ckey"]
                 for l in (self.tmp / "sending_lines.jsonl").read_text().splitlines()]
         self.assertNotIn("old0", keys)
