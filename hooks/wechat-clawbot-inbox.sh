@@ -99,9 +99,19 @@ fi
 # fails, staying silent would leave the message visible to nobody, so fall
 # through to the wake path instead.
 if [[ "$linger_alive" == "1" ]]; then
-  if python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
+  handoff_rc=0
+  python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1 || handoff_rc=$?
+  if [[ "$handoff_rc" -eq 0 ]]; then
     log "linger handoff: worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
     silent "linger worker alive, handed off" "$(jq -cn --argjson n "$count" '{count:$n}')"
+    exit 0
+  fi
+  if [[ "$handoff_rc" -eq 2 ]]; then
+    # Corrupt state: wake nobody. prepare_reply.py already refused; the
+    # message stays in the inbox until a human fixes processed.json.
+    log "prepare_reply refused (corrupt state); staying silent" '{}'
+    silent "state corrupt, not waking" '{"count":0}'
+    exit 0
   fi
   log "prepare_reply failed (linger handoff); falling through to wake" '{}'
 fi
@@ -126,7 +136,16 @@ fi
 # in-progress marks) so the worker only reads to_reply.json and composes.
 # Only the exit code matters: the ack now comes from bridge.py serve
 # (enqueue_ack), so the script's "added" list is not consumed here.
-if ! python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1; then
+prepare_rc=0
+python3 "$BRIDGE_DIR/prepare_reply.py" >/dev/null 2>&1 || prepare_rc=$?
+if [[ "$prepare_rc" -eq 2 ]]; then
+  # prepare_reply.py exits 2 only when processed.json is corrupt. Waking a
+  # worker now would make it compose against an empty view of history.
+  log "prepare_reply refused (corrupt state); staying silent" '{}'
+  silent "state corrupt, not waking" '{"count":0}'
+  exit 0
+fi
+if [[ "$prepare_rc" -ne 0 ]]; then
   log "prepare_reply failed" '{}'
 fi
 
