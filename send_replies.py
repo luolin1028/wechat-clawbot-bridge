@@ -30,8 +30,7 @@ from send_claim import (claim_key, claim_replies, claim_ttl_secs, line_key,
 from send_deliver import (claim_media_retry_entries, deliver,
                           drain_media_retry, load_media_retry,
                           media_retry_key, queue_media_retry,
-                          release_media_retry_entries, retry_parkable,
-                          save_media_retry_merged, schedule_media_retry,
+                          retry_parkable, schedule_media_retry,
                           send_line, split_retry_rows)
 from send_state import (ACKED, CLAIM_TTL_SECS, INBOX, JOURNAL,
                         JOURNAL_COMPACT_MIN_LINES, JOURNAL_MAX_AGE_SECS,
@@ -44,6 +43,14 @@ from send_settle import settle
 
 
 def main():
+    # Fail closed before sending anything: a corrupt processed.json must not
+    # be "repaired" by overwriting it, and claims must not be taken.
+    try:
+        st.load_processed()
+    except st.StateCorrupt as e:
+        sys.stderr.write("WARNING: send blocked, state is corrupt: %s\n" % e)
+        return 2
+
     # Report (never resend) whatever a dead run claimed but never finished.
     lost = recover_journal()
     if lost:
@@ -56,11 +63,17 @@ def main():
     # replies the user already received in part.
     retried, retry_kept, retry_dropped = drain_media_retry(lookup, claim=True)
 
-    claimed, skipped = claim_replies()
-    result = deliver(claimed, lookup)
-    retry_rows, _requeued = settle(claimed, result["sent"], result["unknown"],
-                                   result["failed"], result["acked_add"],
-                                   result["requeue"])
+    try:
+        claimed, skipped = claim_replies()
+        result = deliver(claimed, lookup)
+        retry_rows, _requeued = settle(
+            claimed, result["sent"], result["unknown"], result["failed"],
+            result["acked_add"], result["requeue"],
+            lookup=lookup, no_contact=result.get("no_contact"))
+    except st.StateCorrupt as e:
+        sys.stderr.write("WARNING: send aborted, no state overwritten: %s\n"
+                         % e)
+        return 2
     if retry_rows:
         schedule_media_retry()
 
