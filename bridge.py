@@ -25,6 +25,7 @@ Design notes (see STATE.md):
 """
 import argparse
 import base64
+import faulthandler
 import fcntl
 import hashlib
 import json
@@ -1586,6 +1587,12 @@ def entry():
     would destroy the previous crash's stderr. Writing the traceback to
     bridge.log (append-only) keeps the evidence.
     """
+    # A fatal signal (SIGSEGV/SIGABRT/SIGBUS/SIGILL) in the interpreter
+    # or a C extension kills the process with no Python traceback;
+    # faulthandler dumps the traceback to stderr (serve.log) instead.
+    # It cannot catch SIGKILL, which is why the supervisor records a
+    # forensic snapshot at every serve exit.
+    faulthandler.enable()
     try:
         return main()
     except SystemExit as e:
