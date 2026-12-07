@@ -76,7 +76,7 @@
 
 | 改动 | 风险 | 回滚 |
 |---|---|---|
-| 重试认领 | 认领过期前该条不会被别处重试（媒体最长 360 秒 + 120 秒松弛）；进程崩溃靠租期自然恢复 | 删除 `claim_media_retry_entries` 调用（`claim=False`） |
+| 重试认领 | 认领过期前该条不会被别处重试（媒体最长 420 秒 + 120 秒松弛）；进程崩溃靠租期自然恢复 | 删除 `claim_media_retry_entries` 调用（`claim=False`） |
 | 无联系人计数 | 联系人永久缺失时第 3 次即丢弃并留痕（原本会无限重试） | 恢复只 `kept.append` |
 | 只放行最终行 | 失败的 ack 不再补发（本来在答案之后补发也没有意义） | 去掉 `retry_parkable` 的 kind 判断 |
 | journal compaction | 若实现有误会丢历史取证；只删“已被后续记录取代”与“7 天前已结算”两类，`claimed` 永不删 | 删除 `compact_journal(now)` 调用，文件原样保留 |
@@ -98,7 +98,7 @@
 `9923661`（2026-12-06 20:42）在我的 5112699 之上补了两处，**两处都成立**：
 
 1. **队列写回会吞并新入队**：我原来的 `atomic_write(MEDIA_RETRY, kept)` 用的是轮次开始时的快照，
-   发送一条媒体最长 360 秒，期间别的进程新入队的行会被整文件覆盖抹掉。改为
+   发送一条媒体最长 420 秒，期间别的进程新入队的行会被整文件覆盖抹掉。改为
    `save_media_retry_merged()`：在 `.state.lock` 下按 `(message_id, kind, media_cmd)` 与磁盘现状合并，
    只删除本轮已结算的行。
 2. **非终态失败行被静默删除**：我原来的 `requeue = [r for r in requeue if r["message_id"] not in mixed]`
