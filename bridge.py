@@ -122,6 +122,21 @@ def _cgroup_oom_kills():
     return None
 
 
+def _boot_id():
+    """Kernel boot id (changes on every machine replacement), or None.
+
+    The serve deaths leave no traceback: a SIGKILL (OOM) and a whole-VM
+    replacement look identical in the log. The boot id is what tells them
+    apart -- same boot id means the process was killed on this machine,
+    a different one means the machine was swapped under it.
+    """
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
 def log_heartbeat():
     rss = _rss_kb()
     oom = _cgroup_oom_kills()
@@ -533,7 +548,7 @@ def cmd_serve(args):
         log("another serve already holds %s; exiting without joining" % SERVE_LOCK)
         log("exiting; code=0")
         return 0
-    log("serve starting; pid=%d base=%s" % (os.getpid(), base))
+    log("serve starting; pid=%d base=%s boot_id=%s" % (os.getpid(), base, _boot_id() or "n/a"))
     check_disk_space()
     try:
         post(base, "/ilink/bot/msg/notifystart", {"base_info": base_info()}, token=token, timeout=15)
