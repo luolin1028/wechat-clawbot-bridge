@@ -126,6 +126,7 @@ def drain_media_retry(lookup, send=None, claim=False):
     if claim:
         entries, busy = claim_media_retry_entries(entries)
     sent_ids, kept, dropped = [], [], []
+    no_contact_dropped = []
     settled = []
     # Lines another live run is retrying stay queued without counting an
     # attempt: nothing was tried, and counting would burn the 3-attempt
@@ -147,6 +148,7 @@ def drain_media_retry(lookup, send=None, claim=False):
             e["attempts"] = int(e.get("attempts") or 0) + 1
             if e["attempts"] >= st.MEDIA_RETRY_MAX_ATTEMPTS:
                 dropped.append(e)
+                no_contact_dropped.append(e)
                 settled.append(_queue_key(e))
             else:
                 kept.append(e)
@@ -170,7 +172,11 @@ def drain_media_retry(lookup, send=None, claim=False):
     if claim and entries:
         release_media_retry_entries(entries)
     if dropped:
-        st.append_unconfirmed([dict(e, state="media-dropped") for e in dropped])
+        lost_ids = {str(e.get("message_id")) for e in no_contact_dropped}
+        st.append_unconfirmed([
+            dict(e, state="dropped-no-contact"
+                 if str(e.get("message_id")) in lost_ids else "media-dropped")
+            for e in dropped])
         sys.stderr.write("WARNING: %d media line(s) never went out after %d "
                          "attempts; see %s\n"
                          % (len(dropped), st.MEDIA_RETRY_MAX_ATTEMPTS,
@@ -266,7 +272,7 @@ def deliver(claimed, lookup):
     claimed.sort(key=lambda r: st.KIND_RANK[r["kind"]])
     sent, unknown, failed = [], [], []
     ack_sent, ack_failed = [], []
-    acked_add, requeue = [], []
+    acked_add, requeue, no_contact = [], [], []
     for r in claimed:
         mid = r["message_id"]
         kind = r["kind"]
@@ -278,7 +284,10 @@ def deliver(claimed, lookup):
             st.journal_append([{"ckey": r.get("ckey"), "at": int(time.time()),
                                 "state": "dropped-no-contact"}])
             if kind == "final":
+                # The line itself is parked in the retry queue by settle so
+                # the miss is counted and surfaced instead of vanishing.
                 failed.append(mid)
+                no_contact.append(r)
             else:
                 ack_failed.append(mid)
             continue
@@ -303,4 +312,5 @@ def deliver(claimed, lookup):
                 requeue.append(r)
     return {"sent": sent, "unknown": unknown, "failed": failed,
             "ack_sent": ack_sent, "ack_failed": ack_failed,
-            "acked_add": acked_add, "requeue": requeue}
+            "acked_add": acked_add, "requeue": requeue,
+            "no_contact": no_contact}

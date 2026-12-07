@@ -49,6 +49,15 @@ MEDIA_CMD_FIELD = {"send-image": "image", "send-file": "file",
                    "send-video": "video"}
 
 
+class StateCorrupt(Exception):
+    """A state file exists but cannot be trusted.
+
+    Missing files are a fresh install (empty state); an unreadable or
+    wrongly-shaped one is a state error. Callers fail closed: no claim, no
+    truncation, no overwrite, because "empty" would replay all history.
+    """
+
+
 @contextmanager
 def state_lock():
     """Exclusive lock on .state.lock. Never nest two of these."""
@@ -172,6 +181,24 @@ def load_json(path, default):
     except (FileNotFoundError, ValueError):
         return default
 
+def load_processed():
+    """Read processed.json, failing closed on corruption.
+
+    send_state is the single state reader for the send layers; returning
+    [] for a truncated file would re-answer every message in the inbox.
+    A missing file is a fresh install and is fine.
+    """
+    if not os.path.exists(PROCESSED):
+        return []
+    try:
+        with open(PROCESSED) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise StateCorrupt("processed.json is unreadable: %s" % e)
+    if not isinstance(data, list):
+        raise StateCorrupt("processed.json is not a JSON array")
+    return data
+
 def atomic_write(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -182,6 +209,23 @@ def atomic_write(path, data):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+def atomic_write_lines(path, records):
+    """Atomically rewrite a JSONL file and fsync it before the rename."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def read_lines(path):
     out = []
@@ -202,11 +246,11 @@ def read_lines(path):
 def journal_append(records):
     """Durably record what was claimed and how each send ended.
 
-    Claiming truncates replies.jsonl, so without this a process killed
+    Claiming rewrites replies.jsonl, so without this a process killed
     mid-send (machine swaps every ~2 h, kills by PID) leaves the claimed
     replies nowhere: no file, no retry, no trace. Appended and fsynced
-    before the truncation for exactly that reason. Best effort: a journal
-    failure must never block a send.
+    before the rewrite for exactly that reason. A failure is reported to
+    the claim layer, which then aborts without removing any line.
     """
     records = [r for r in records if r]
     if not records:

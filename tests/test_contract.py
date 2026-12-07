@@ -326,6 +326,60 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(data["ack_sent"], [])
         self.assertEqual(data["skipped"], ["a4"])
 
+    def test_send_refuses_corrupt_processed(self):
+        """A corrupt processed.json must abort the send run untouched."""
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "x1", "text": "hi"})
+        (self.tmp / "processed.json").write_text("{broken")
+        before = (self.tmp / "processed.json").read_bytes()
+        proc = self.run_py("send_replies.py")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual((self.tmp / "processed.json").read_bytes(), before)
+        self.assertEqual(len((self.tmp / "replies.jsonl")
+                             .read_text().splitlines()), 1)
+        self.assertFalse((self.tmp / "send_calls.jsonl").exists())
+
+    def test_no_contact_final_is_parked_then_reported(self):
+        """No contact must not silently vanish: park, count, then report."""
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "ghost", "text": "hi"})
+        for _ in range(4):
+            self.out_json(self.run_py("send_replies.py"))
+        self.assertFalse((self.tmp / "send_calls.jsonl").exists())
+        self.assertEqual(load(self.tmp / "media_retry.jsonl", []), [])
+        last = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()[-1]
+        rec = json.loads(last)
+        self.assertEqual(rec["message_id"], "ghost")
+        self.assertEqual(rec["state"], "dropped-no-contact")
+        self.assertEqual(rec["attempts"], 3)
+
+    def test_hook_stays_silent_when_prepare_refuses_corrupt_state(self):
+        home = self.tmp / "home"
+        bdir = home / "workspace" / "wechat-clawbot-bridge"
+        bdir.mkdir(parents=True)
+        shutil.copy(REPO / "prepare_reply.py", bdir)
+        shutil.copy(REPO / "bridge_config.json", bdir)
+        (bdir / "inbox.jsonl").write_text(json.dumps({
+            "message_id": "h1", "from_user_id": "u",
+            "context_token": "t", "text": "hi", "ts": 1}))
+        (bdir / "processed.json").write_text("{broken")
+        runtime = self.tmp / "hook_runtime.sh"
+        runtime.write_text(
+            "log() { :; }\n"
+            "silent() { printf 'SILENT:%s\\n' \"$1\"; exit 0; }\n"
+            "hook_state_get() { echo '{}'; }\n"
+            "hook_state_set() { :; }\n"
+            "wake() { printf 'WAKE:%s\\n' \"$1\"; }\n")
+        env = os.environ.copy()
+        env["HOME"] = str(home)
+        env["HATCH_HOOK_RUNTIME"] = str(runtime)
+        proc = subprocess.run(
+            ["bash", str(REPO / "hooks" / "wechat-clawbot-inbox.sh")],
+            capture_output=True, text=True, timeout=15, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("SILENT:", proc.stdout)
+        self.assertNotIn("WAKE:", proc.stdout)
+
     def test_concurrent_final_sends_once(self):
         self.seed_message("c1")
         self.out_json(self.run_py("prepare_reply.py"))
@@ -757,12 +811,19 @@ class SendDurabilityTests(unittest.TestCase):
         self._saved = {n: getattr(send_state, n)
                        for n in ("JOURNAL", "UNCONFIRMED", "MEDIA_RETRY",
                                  "LOCK", "SENDING", "JOURNAL_MAX_AGE_SECS",
-                                 "JOURNAL_COMPACT_MIN_LINES")}
+                                 "JOURNAL_COMPACT_MIN_LINES", "REPLIES",
+                                 "PROCESSED", "PROCESSING", "TO_REPLY",
+                                 "ACKED")}
         send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
         send_state.UNCONFIRMED = str(self.tmp / "unconfirmed_sends.jsonl")
         send_state.MEDIA_RETRY = str(self.tmp / "media_retry.jsonl")
         send_state.LOCK = str(self.tmp / ".state.lock")
         send_state.SENDING = str(self.tmp / "sending.json")
+        send_state.REPLIES = str(self.tmp / "replies.jsonl")
+        send_state.PROCESSED = str(self.tmp / "processed.json")
+        send_state.PROCESSING = str(self.tmp / "processing.json")
+        send_state.TO_REPLY = str(self.tmp / "to_reply.json")
+        send_state.ACKED = str(self.tmp / "acked.json")
 
     def tearDown(self):
         for name, value in self._saved.items():
@@ -896,7 +957,9 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertEqual([e["message_id"] for e in dropped], ["m11"])
         self.assertEqual(self.sr.load_media_retry(), [])
         line = (self.tmp / "unconfirmed_sends.jsonl").read_text().splitlines()[-1]
-        self.assertEqual(json.loads(line)["state"], "media-dropped")
+        rec = json.loads(line)
+        self.assertEqual(rec["state"], "dropped-no-contact")
+        self.assertEqual(rec["attempts"], self.st.MEDIA_RETRY_MAX_ATTEMPTS)
 
     def test_only_terminal_lines_are_parked(self):
         """A late "已收到" must never follow the answer."""
@@ -978,6 +1041,128 @@ class SendDurabilityTests(unittest.TestCase):
              "message_id": "m3", "kind": "final", "text": "still sending"},
         ])
         self.assertEqual(self.sr.recover_journal(now), [])
+
+    # ----- loss hardening (2026-12-07) ----------------------------------
+    def test_journal_failure_leaves_replies_and_sending_untouched(self):
+        """No durable claim record means no claim, no truncation, no rollback."""
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "j1", "text": "hi"})
+        now = int(time.time())
+        write(self.tmp / "sending.json",
+              {"old|final|text": {"at": now, "by": 1,
+                                  "expires_ts": now + 600}})
+        before = (self.tmp / "sending.json").read_bytes()
+        orig = self.st.journal_append
+        self.st.journal_append = lambda rows: False
+        self.addCleanup(setattr, self.st, "journal_append", orig)
+        claimed, skipped = self.sr.claim_replies()
+        self.assertEqual(claimed, [])
+        lines = (self.tmp / "replies.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["message_id"], "j1")
+        self.assertEqual((self.tmp / "sending.json").read_bytes(), before)
+
+    def test_line_claimed_elsewhere_stays_in_replies(self):
+        """A claim held by another live run must survive this pass.
+
+        Clearing the whole file here was the crash window: if this run died
+        after claiming but before sending, the next run swept the still
+        unsent line away.
+        """
+        now = int(time.time())
+        held = self.sr.claim_key("held", "final", None)
+        write(self.tmp / "sending.json",
+              {held: {"at": now, "by": 999999, "expires_ts": now + 600}})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "held", "text": "old"})
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "free", "text": "new"})
+        claimed, skipped = self.sr.claim_replies()
+        self.assertEqual([c["message_id"] for c in claimed], ["free"])
+        self.assertIn("held", skipped)
+        rows = [json.loads(line) for line in
+                (self.tmp / "replies.jsonl").read_text().splitlines()]
+        self.assertEqual([r["message_id"] for r in rows], ["held"])
+        sending = load(self.tmp / "sending.json", {})
+        self.assertIn("free|final|text", sending)
+        self.assertIn(held, sending)
+
+    def test_corrupt_processed_claim_refuses_without_touching_state(self):
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "c1", "text": "hi"})
+        (self.tmp / "processed.json").write_text("{broken")
+        claimed, skipped = self.sr.claim_replies()
+        self.assertEqual(claimed, [])
+        self.assertEqual(len((self.tmp / "replies.jsonl")
+                             .read_text().splitlines()), 1)
+        self.assertFalse((self.tmp / "sending.json").exists())
+        with self.assertRaises(self.st.StateCorrupt):
+            self.st.load_processed()
+
+    def test_corrupt_processed_settle_does_not_overwrite(self):
+        (self.tmp / "processed.json").write_text("{broken")
+        before = (self.tmp / "processed.json").read_bytes()
+        with self.assertRaises(self.st.StateCorrupt):
+            self.sr.settle([], [], [], [], [], [])
+        self.assertEqual((self.tmp / "processed.json").read_bytes(), before)
+
+    def test_settle_lands_durable_queues_before_processed(self):
+        calls = []
+        orig_write = self.st.atomic_write
+        orig_lines = self.st.atomic_write_lines
+
+        def record_write(path, data):
+            calls.append(path)
+            return orig_write(path, data)
+
+        def record_lines(path, rows):
+            calls.append(path)
+            return orig_lines(path, rows)
+
+        self.st.atomic_write = record_write
+        self.st.atomic_write_lines = record_lines
+        self.addCleanup(setattr, self.st, "atomic_write", orig_write)
+        self.addCleanup(setattr, self.st, "atomic_write_lines", orig_lines)
+        mixed = {"message_id": "mix", "kind": "final",
+                 "media_cmd": "send-image", "media_path": "/x.png",
+                 "text": "", "ckey": "mix|final|send-image"}
+        pure = {"message_id": "pure", "kind": "final", "media_cmd": None,
+                "media_path": None, "text": "hi",
+                "ckey": "pure|final|text"}
+        retry, requeued = self.sr.settle(
+            [mixed, pure], ["mix"], [], ["mix", "pure"], [],
+            [mixed, pure])
+        self.assertEqual([r["message_id"] for r in retry], ["mix"])
+        self.assertEqual([r["message_id"] for r in requeued], ["pure"])
+        processed_at = calls.index(self.st.PROCESSED)
+        self.assertLess(calls.index(self.st.MEDIA_RETRY), processed_at)
+        self.assertLess(calls.index(self.st.REPLIES), processed_at)
+
+    def test_atomic_write_lines_is_fsynced(self):
+        calls = []
+        orig = os.fsync
+        os.fsync = lambda fd: calls.append(fd)
+        self.addCleanup(setattr, os, "fsync", orig)
+        path = self.tmp / "lines.jsonl"
+        self.st.atomic_write_lines(str(path), [{"a": 1}])
+        self.assertTrue(calls)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(rows, [{"a": 1}])
+
+    def test_no_contact_final_line_is_parked_not_dropped(self):
+        claimed = [{"message_id": "nc", "kind": "final", "text": "hi",
+                    "media_cmd": None, "media_path": None,
+                    "ckey": "nc|final|text"}]
+        result = self.sr.deliver(claimed, {})
+        self.assertEqual([r["message_id"] for r in result["no_contact"]],
+                         ["nc"])
+        self.sr.settle(claimed, [], [], result["failed"], [],
+                       result["requeue"],
+                       no_contact=result["no_contact"])
+        entries = self.sr.load_media_retry()
+        self.assertEqual([e["message_id"] for e in entries], ["nc"])
+        self.assertEqual(entries[0]["attempts"], 0)
+        self.assertFalse((self.tmp / "replies.jsonl").exists())
 
 
 class IdentityAndProbeTests(unittest.TestCase):

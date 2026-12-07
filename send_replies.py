@@ -44,6 +44,14 @@ from send_settle import settle
 
 
 def main():
+    # Fail closed before sending anything: a corrupt processed.json must not
+    # be "repaired" by overwriting it, and claims must not be taken.
+    try:
+        st.load_processed()
+    except st.StateCorrupt as e:
+        sys.stderr.write("WARNING: send blocked, state is corrupt: %s\n" % e)
+        return 2
+
     # Report (never resend) whatever a dead run claimed but never finished.
     lost = recover_journal()
     if lost:
@@ -56,11 +64,17 @@ def main():
     # replies the user already received in part.
     retried, retry_kept, retry_dropped = drain_media_retry(lookup, claim=True)
 
-    claimed, skipped = claim_replies()
-    result = deliver(claimed, lookup)
-    retry_rows, _requeued = settle(claimed, result["sent"], result["unknown"],
-                                   result["failed"], result["acked_add"],
-                                   result["requeue"])
+    try:
+        claimed, skipped = claim_replies()
+        result = deliver(claimed, lookup)
+        retry_rows, _requeued = settle(
+            claimed, result["sent"], result["unknown"], result["failed"],
+            result["acked_add"], result["requeue"],
+            no_contact=result.get("no_contact"))
+    except st.StateCorrupt as e:
+        sys.stderr.write("WARNING: send aborted, no state overwritten: %s\n"
+                         % e)
+        return 2
     if retry_rows:
         schedule_media_retry()
 
