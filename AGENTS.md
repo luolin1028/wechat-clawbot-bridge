@@ -37,21 +37,32 @@ python3 bridge.py status       # shows login state and queue counts
 `wait-login` polls up to ~280 s; if it reports NEED_VERIFYCODE, the user's
 phone shows digits — rerun with `--verify-code <digits>`.
 
-## 3. Start serve (direct process)
+## 3. Start serve (supervised)
 
 ```
 cd <bridge-dir>
-PYTHONUNBUFFERED=1 setsid nohup /usr/bin/python3 bridge.py serve >> serve.log 2>&1 < /dev/null &
+TZ=UTC setsid nohup bash serve_supervisor.sh >> supervisor.log 2>&1 < /dev/null &
 ```
 
-Then set up a 1-minute watchdog (a cron job or equivalent) that checks
-the serve process is alive (`pgrep -f "bridge.py serve"`) and its
-heartbeat in `serve.log` is fresh (within ~2 min), and restarts it with
-the same command if not. Do not use systemd for serve: on ephemeral VMs
-the unit file in `/etc/systemd/system` is wiped on every machine
-replacement, and serve stays down until something reinstalls it. The
-`systemd/` unit is kept only as an optional alternative for stable
-servers where `/etc` persists.
+`serve_supervisor.sh` is a tiny bash loop (flock single-instance): it
+starts `bridge.py serve`, waits for it, and restarts it within seconds
+when it exits, logging each exit with a forensic snapshot (free memory,
+pressure, top processes) to `supervisor.log`. It never starts a second
+serve: if one is already running it waits for that one to exit first.
+Do NOT start `bridge.py serve` directly while the supervisor runs.
+To stop serve deliberately (deploy): kill the supervisor PID with plain
+`kill` -- it forwards SIGTERM to serve, which drains (up to one 70 s
+poll) and exits; then deploy, then start the supervisor again.
+Do not use systemd for serve: on ephemeral VMs the unit file in
+`/etc/systemd/system` is wiped on every machine replacement, and serve
+stays down until something reinstalls it. The `systemd/` unit is kept
+only as an optional alternative for stable servers where `/etc` persists.
+
+The `wechat-clawbot-serve` hook (120 s poll) is the second layer: it
+wakes a worker when serve is dead or wedged, or the supervisor is down.
+Its worker prompt (in `hooks/wechat-clawbot-serve.json`) restarts the
+supervisor, never serve directly. The hook script lives in the repo
+under `hooks/`; copy it to `~/hooks/scripts/` when it changes.
 
 Also run `python3 bridge.py maintain` once a day (cron or equivalent): it
 archives already-processed inbox lines into `inbox.old.jsonl` and deletes
@@ -64,14 +75,15 @@ Copy `hooks/wechat-clawbot-inbox.sh` to `~/hooks/scripts/` and
 5 s, runs `prepare_reply.py`, and wakes a worker. The worker prompt lives
 in the `.json` — read it before changing anything about replies.
 
-Do NOT enable the old `wechat-clawbot-serve` hook watchdog: serve is
-supervised by the 1-minute watchdog cron; two supervisors can
-double-start serve.
+Also copy `hooks/wechat-clawbot-serve.sh` to `~/hooks/scripts/` and
+`hooks/wechat-clawbot-serve.json` to `~/hooks/definitions/` (the serve
+watchdog, second layer under the supervisor; see step 3). When you edit
+either hook definition, bump `updated_at_ms` (see step 6).
 
 ## 5. Verify
 
 ```
-python3 tests/test_contract.py   # 68 offline contract tests, must all pass
+python3 tests/test_contract.py   # 94 offline contract tests, must all pass
 ```
 
 Then ask the user to send a real message on WeChat and confirm the reply
