@@ -42,4 +42,16 @@ if (( now - last_ts < 180 )); then
 fi
 
 hook_state_set "$(jq -cn --argjson ts "$now" '{last_ts:$ts}')"
-wake "wechat bridge serve is $status" "$(jq -cn --arg s "$status" --argjson pid "${serve_pid:-0}" '{serve:$s,pid:$pid}')"
+
+# Boot identity: tells a machine replacement apart from a same-machine kill.
+# bridge.py logs boot_id on every "serve starting" line; compare the dead
+# serve's boot id with the current one. null when either side is unknown
+# (e.g. the dead serve started before boot_id logging existed).
+cur_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+last_boot="$(grep -h "serve starting" "$BRIDGE_DIR/serve.log" 2>/dev/null | tail -n 1 | grep -o 'boot_id=[0-9a-f-]*' | cut -d= -f2 || true)"
+boot_changed_json=null
+if [[ -n "${last_boot:-}" && "$cur_boot" != "unknown" ]]; then
+  if [[ "$cur_boot" == "$last_boot" ]]; then boot_changed_json=false; else boot_changed_json=true; fi
+fi
+
+wake "wechat bridge serve is $status" "$(jq -cn --arg s "$status" --argjson pid "${serve_pid:-0}" --argjson bc "$boot_changed_json" '{serve:$s,pid:$pid,boot_changed:$bc}')"
