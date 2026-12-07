@@ -463,3 +463,39 @@ duplicate the user sees, and the re-queued line still has no trigger.
   Fix by keying by user id if typing is ever re-enabled. Typing
   stays disabled per user request (it never showed on the user's
   side).
+- **Serve silent deaths, root cause 2026-12-07 (8 deaths that day).**
+  Audited serve.log + the watchdog hook log per pid. 6 of 8 were whole-
+  machine replacements (boot_id changed at the next start; hook wake
+  reported boot_changed=true). 2 were same-machine silent SIGKILLs with
+  no traceback, no signal line, no watchdog kill order and no OOM record
+  visible from inside the cell: pid 2151 (~04:59-05:01, lived ~2-4 min)
+  and pid 1888 (~09:39-09:41, lived ~2 min). Code audit: there is no
+  silent exit path in bridge.py -- every Python-level exit logs (FATAL /
+  exiting / signal / serve stopped), log() flushes both stdout and
+  bridge.log, and the getUpdates "Remote end closed connection" error is
+  a catchable RemoteDisconnected (proven with a stub server that closes
+  without responding). No cron, no systemd unit, no kill/pkill in any
+  bridge or hook script, no wedged wake named either pid, kernel OOM
+  journal empty, systemd-oomd inactive, serve RSS only ~26 MB vs the
+  456 MB hatch daemon. Both same-machine deaths fell within ~10 min of
+  a machine boot while the host's os-intent apt replay was running --
+  timing only, unproven. The killer itself is still unidentified
+  (host/platform-side SIGKILL is the remaining explanation by exclusion).
+  Fix (2026-12-07): local supervisor `serve_supervisor.sh` (bash loop,
+  flock single-instance, never double-starts serve, <30 s lived child
+  backs off 30 s, records free memory / pressure / top processes at
+  every exit to supervisor.log) + `faulthandler.enable()` in bridge.py
+  entry() so a future SIGSEGV/SIGABRT leaves a traceback in serve.log.
+  The 120 s watchdog hook stays as the second layer (wedged serve, dead
+  supervisor, machine replacement); its worker prompt now restarts the
+  supervisor, never serve directly. Deliberate stop: kill the supervisor
+  PID (it forwards SIGTERM to serve). Also synced the merged serve-clock
+  hook script (fail-closed on future timestamps) to ~/hooks/scripts/;
+  the four-branch deploy had not copied it. Deployed 2026-12-07 ~10:08
+  UTC: supervisor pid 19857, serve restarted as pid 20111, heartbeat
+  normal. Backup in backups/pre-serve-supervisor-20261207-1007/.
+  Residual risks: machine replacements still take 2-38 min to recover
+  (new machine boot + hook + worker cold start; hook log showed a 38 min
+  gap 04:18-04:57 on 2026-12-07); a same-machine death within 30 s of
+  starting waits out the 30 s backoff; supervisor.log itself is not
+  rotated.
