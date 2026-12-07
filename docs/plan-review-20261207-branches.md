@@ -89,8 +89,8 @@
   破坏 `subprocess.run` 取 returncode 的坑，是对的。
 - `log()` 轮转标注了「跨进程竞态，最多丢一行日志」，可接受。
 - `clean_images()` 按 mtime 删除 7 天前的入站图片：若一条消息卡住超过 7 天且
-  `to_reply.json` 里仍引用 `image_paths`，worker 会读不到图。建议同 `_referenced_message_ids()`
-  一样，跳过 `to_reply.json` 里仍被引用的文件。
+  `to_reply.json` 里仍引用 `image_paths`，worker 会读不到图。**本分支已一并修掉**
+  （新增 `_referenced_image_paths()`，被待办任务引用的图片不论多久都不删）。
 - `_sd_notify` 仍每心跳调用（cron 方案下是 no-op），他们已把清理列进 P3-2 未做。
 
 ## 五、残留优化项（按性价比）
@@ -118,6 +118,6 @@
 | `send_deliver.py` | `queue_media_retry(..., lookup=None)` 写入收件人；`drain_media_retry` 回退到条目自带收件人 |
 | `send_settle.py` | `settle(..., lookup=None)` 透传给 `queue_media_retry` |
 | `send_replies.py` | 调用 settle 时传入 lookup |
-| `bridge.py` | 新增 `_referenced_message_ids()`；`compact_inbox()` 跳过被引用行；补 3 个状态文件路径常量 |
-| `tests/test_contract.py` | 新增 4 项回归测试 |
+| `bridge.py` | 新增 `_referenced_message_ids()` / `_referenced_image_paths()`；`compact_inbox()` 跳过被引用行、`clean_images()` 跳过被引用图片；补 3 个状态文件路径常量 |
+| `tests/test_contract.py` | 新增 5 项回归测试（共 73 项） |
 | `docs/plan-review-optimizations.md` 之外 | 新增本文件 |

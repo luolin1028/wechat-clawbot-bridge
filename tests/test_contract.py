@@ -1102,6 +1102,7 @@ class RetryQueueSelfContainedTests(unittest.TestCase):
             "message_id": "m9", "from_user_id": "u1",
             "context_token": "tok9", "text": "发张图", "ts": now})
         write(self.tmp / "processed.json", ["m9"])
+
         write(self.tmp / "sending.json", [])
         self.sd.queue_media_retry(
             [{"message_id": "m9", "kind": "final", "media_cmd": "send-image",
@@ -1135,6 +1136,22 @@ class RetryQueueSelfContainedTests(unittest.TestCase):
             {}, send=lambda r, c: calls.append(c) or 0)
         self.assertEqual(sent, ["m9"])
         self.assertEqual(calls, [("u1", "tok9")])
+
+    def test_clean_images_keeps_referenced_file(self):
+        imgs = str(self.tmp / "images")
+        self.bridge.IMAGES_DIR = imgs
+        os.makedirs(imgs, exist_ok=True)
+        old_img = os.path.join(self.bridge.IMAGES_DIR, "m9_0.jpg")
+        old_other = os.path.join(self.bridge.IMAGES_DIR, "gone_0.jpg")
+        for f in (old_img, old_other):
+            open(f, "wb").write(b"x")
+            os.utime(f, (time.time() - 30 * 86400,) * 2)
+        write(self.tmp / "to_reply.json",
+              [{"message_id": "m9", "image_paths": [old_img]}])
+        removed = self.bridge.clean_images()
+        self.assertEqual(removed, 1)
+        self.assertTrue(os.path.exists(old_img))     # still referenced
+        self.assertFalse(os.path.exists(old_other))  # genuinely old
 
     def test_unrelated_processed_rows_are_still_archived(self):
         self._seed_closed_message_with_parked_media()

@@ -1297,7 +1297,8 @@ def _referenced_message_ids():
     ids = set()
     for path in (MEDIA_RETRY_FILE, TO_REPLY_FILE):
         try:
-            data = json.loads(open(path, encoding="utf-8").read() or "[]")
+            with open(path, encoding="utf-8") as f:
+                data = json.loads(f.read() or "[]")
         except (OSError, ValueError):
             continue
         if isinstance(data, list):
@@ -1305,7 +1306,8 @@ def _referenced_message_ids():
                 if isinstance(e, dict) and e.get("message_id"):
                     ids.add(str(e["message_id"]))
     try:
-        sending = json.loads(open(SENDING_FILE, encoding="utf-8").read() or "{}")
+        with open(SENDING_FILE, encoding="utf-8") as f:
+            sending = json.loads(f.read() or "{}")
     except (OSError, ValueError):
         sending = {}
     if isinstance(sending, dict):
@@ -1385,9 +1387,37 @@ def compact_inbox():
             os.close(fd)
 
 
+def _referenced_image_paths():
+    """Image files still named by a pending task; never delete those.
+
+    Same class of bug as the inbox compaction one: a message can sit pending
+    (worker died, media retry waiting) while its inbound image ages past the
+    TTL, and the worker would then read a path that no longer exists.
+    """
+    paths = set()
+    try:
+        with open(TO_REPLY_FILE, encoding="utf-8") as f:
+            data = json.loads(f.read() or "[]")
+    except (OSError, ValueError):
+        return paths
+    if not isinstance(data, list):
+        return paths
+    for task in data:
+        if not isinstance(task, dict):
+            continue
+        for path in (task.get("image_paths") or []):
+            if path:
+                paths.add(os.path.abspath(str(path)))
+    return paths
+
+
 def clean_images():
-    """Delete inbound images older than images_ttl_days. Best effort."""
+    """Delete inbound images older than images_ttl_days. Best effort.
+
+    Files still referenced by a pending task are kept regardless of age.
+    """
     cutoff = time.time() - IMAGES_TTL_DAYS * 86400
+    protected = _referenced_image_paths()
     removed = 0
     try:
         names = os.listdir(IMAGES_DIR)
@@ -1396,6 +1426,8 @@ def clean_images():
     for name in names:
         path = os.path.join(IMAGES_DIR, name)
         try:
+            if os.path.abspath(path) in protected:
+                continue
             if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
                 os.remove(path)
                 removed += 1
