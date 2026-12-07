@@ -6,6 +6,9 @@
 # this script is cheap bash polling and only wakes an agent when something
 # is actually wrong.
 set -euo pipefail
+# serve.log timestamps are UTC (serve is started with TZ=UTC); parse them
+# in UTC too, or the heartbeat age is off by the local offset.
+export TZ=UTC
 source "$HATCH_HOOK_RUNTIME"
 
 BRIDGE_DIR="$HOME/workspace/wechat-clawbot-bridge"
@@ -29,6 +32,20 @@ if [[ -n "${serve_pid:-}" ]]; then
     now="$(date +%s)"
     if (( now - hb_epoch < STALE_SECS )); then
       silent "serve running, heartbeat fresh" "$(jq -cn --argjson pid "$serve_pid" '{serve:"running",pid:$pid}')"
+    fi
+  else
+    # No heartbeat for this pid yet: a fresh serve takes ~76 s to write
+    # its first heartbeat. Do not call it wedged before then, or the
+    # watchdog wakes a worker that kills a healthy just-started serve
+    # (this bit pid 6227 on 2026-12-06).
+    start_line="$(grep -h "serve starting; pid=$serve_pid" "$BRIDGE_DIR/serve.log" 2>/dev/null | tail -n 1 || true)"
+    if [[ -n "${start_line:-}" ]]; then
+      start_ts="$(printf '%s' "$start_line" | cut -c1-19)"
+      start_epoch="$(date -d "$start_ts" +%s 2>/dev/null || echo 0)"
+      now="$(date +%s)"
+      if (( now - start_epoch < STALE_SECS )); then
+        silent "serve starting, no heartbeat yet" "$(jq -cn --argjson pid "$serve_pid" '{serve:"starting",pid:$pid}')"
+      fi
     fi
   fi
 fi
