@@ -1558,5 +1558,26 @@ class ServeClockTests(unittest.TestCase):
         self.assertIn("treating as stale", src)
 
 
+class RepoHygieneTests(unittest.TestCase):
+    """Runtime artifacts must never be committable.
+
+    Every bridge runtime file is ignored: state (cursor, processed, replies,
+    sending, acked, worker_times), logs, and the state/serve locks. The serve
+    supervisor added .supervisor.lock and supervisor.log later, and both are
+    written into the repo directory, so leaving them out means `git add -A`
+    can commit a lock file and a growing forensic log. One place, one list:
+    this test fails when a new runtime file is added without being ignored.
+    """
+
+    def test_runtime_files_are_gitignored(self):
+        entries = {ln.strip() for ln in
+                   (REPO / ".gitignore").read_text().splitlines()
+                   if ln.strip() and not ln.strip().startswith("#")}
+        for name in (".supervisor.lock", "supervisor.log", ".serve.lock",
+                     ".state.lock", "sending_lines.jsonl",
+                     "unconfirmed_sends.jsonl", "media_retry.jsonl"):
+            self.assertIn(name, entries, "%s must be gitignored" % name)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
