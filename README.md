@@ -15,7 +15,7 @@
 ## 现在能跑通什么
 
 - `bridge.py serve` 长轮询收微信消息，写入 `inbox.jsonl`
-- Hook 每 5 秒检查未回消息，再唤醒 Muse worker。即时确认（`kind=ack`，不标已处理）已移到 serve：消息落 inbox 后按批只发一条。运行机默认关闭（`ack_immediate=false`，2026-12-02 用户定），改 true 重启 serve 即开
+- Hook 每 5 秒检查未回消息，再唤醒 Muse worker。即时确认（`kind=ack`，不标已处理）已移到 serve：消息落 inbox 后按批只发一条。运行机默认关闭（`ack_immediate=false`，2026-12-02 用户定），改 true 重启 serve 即开。另有慢确认（2026-12-10 上线）：消息超过 60 秒还没回，serve 守护线程只发一次「正在处理，请稍等一会」（`ack_slow_secs` / `ack_slow_text`，每条最多一次，60 秒内回了的不发）
 - 长任务不打印状态（用户 2026-12-06 决定）；worker 每约 60 秒刷新 `processing` 心跳，长命令前用
   `touch_processing.py --for <秒>` 写租约，避免被当成死掉而救援抢占
 - worker 回完 linger（闲 1800 秒 / 总共 60 分钟，2026-12-02 起上线测试），跟进消息走热路径；2026-12-06 速度改造：`linger_watch.py` 写 `linger_alive.json` 心跳、hook 有存活 linger 时只做 `prepare_reply.py` 交给它、不再唤醒新 worker、发送与等待合进 `reply_and_linger.py`（单次等 240 秒、循环续跑）。实测有效窗口只有几分钟（worker 执行提前结束、连带杀掉等待子进程），不是 30 分钟；跟进消息热路径实测 17–22 秒
