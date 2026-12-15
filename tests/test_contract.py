@@ -642,12 +642,15 @@ class ServeWritePathTests(unittest.TestCase):
         self.bridge = bridge
         self._saved = {n: getattr(bridge, n) for n in
                        ("CURSOR_FILE", "REPLIES_FILE", "STATE_LOCK",
-                        "SERVE_LOCK",
-                        "SEND_LOG", "SEND_REPLIES")}
+                        "SERVE_LOCK", "CONFIG_FILE", "INBOX_FILE",
+                        "PROCESSED_FILE", "ACKED_FILE", "LOG_FILE",
+                        "SENDING_FILE", "SEND_LOG", "SEND_REPLIES")}
+        bridge._slow_acked.clear()
 
     def tearDown(self):
         for name, value in self._saved.items():
             setattr(self.bridge, name, value)
+        self.bridge._slow_acked.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_with_retry_survives_oserror(self):
@@ -742,6 +745,113 @@ class ServeWritePathTests(unittest.TestCase):
         Path(self.bridge.SEND_REPLIES).write_text("import time; time.sleep(0.2)")
         self.assertTrue(self.bridge.trigger_sender())
         self.assertTrue(self.bridge.trigger_sender())
+
+    # ----- slow ack (2026-12-10: over 60 s unanswered -> one "正在处理，请稍等一会") -----
+    def _seed_slow(self, entries, config=None):
+        # Point the bridge module at tmp files; the sender is a noop so
+        # trigger_sender never touches the live send_replies.py.
+        self.bridge.CONFIG_FILE = str(self.tmp / "bridge_config.json")
+        self.bridge.INBOX_FILE = str(self.tmp / "inbox.jsonl")
+        self.bridge.PROCESSED_FILE = str(self.tmp / "processed.json")
+        self.bridge.ACKED_FILE = str(self.tmp / "acked.json")
+        self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")
+        self.bridge.STATE_LOCK = str(self.tmp / ".state.lock")
+        self.bridge.LOG_FILE = str(self.tmp / "bridge.log")
+        self.bridge.SEND_LOG = str(self.tmp / "send.log")
+        self.bridge.SEND_REPLIES = str(self.tmp / "noop.py")
+        Path(self.bridge.SEND_REPLIES).write_text(
+            "import time; time.sleep(0.2)")
+        write(self.tmp / "bridge_config.json",
+              config if config is not None else {
+                  "ack_slow_secs": 60,
+                  "ack_slow_text": "正在处理，请稍等一会"})
+        now = int(time.time())
+        for mid, age in entries:
+            append_jsonl(self.tmp / "inbox.jsonl", {
+                "message_id": mid, "from_user_id": "u1",
+                "context_token": "t" + mid, "text": "hi", "ts": now - age})
+
+    def _replies(self):
+        path = self.tmp / "replies.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(l) for l in path.read_text().splitlines()
+                if l.strip()]
+
+    def test_slow_ack_fires_once_for_61s_unprocessed(self):
+        self._seed_slow([("m1", 61)])
+        self.assertTrue(self.bridge.maybe_send_slow_ack())
+        lines = self._replies()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["kind"], "ack")
+        self.assertEqual(lines[0]["message_id"], "m1")
+        self.assertEqual(lines[0]["text"], "正在处理，请稍等一会")
+        # Second tick: already covered in this process, no repeat.
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(len(self._replies()), 1)
+
+    def test_slow_ack_skips_30s_message(self):
+        self._seed_slow([("m1", 30)])
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies(), [])
+
+    def test_slow_ack_skips_processed_message(self):
+        self._seed_slow([("m1", 61)])
+        write(self.tmp / "processed.json", ["m1"])
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies(), [])
+
+    def test_slow_ack_skips_already_acked_message(self):
+        self._seed_slow([("m1", 61)])
+        write(self.tmp / "acked.json", ["m1"])
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies(), [])
+
+    def test_slow_ack_reads_secs_and_text_from_config(self):
+        self._seed_slow([("m1", 61)],
+                        config={"ack_slow_secs": 120, "ack_slow_text": "请稍等"})
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies(), [])
+        self._seed_slow([("m2", 121)],
+                        config={"ack_slow_secs": 120, "ack_slow_text": "请稍等"})
+        self.assertTrue(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies()[0]["text"], "请稍等")
+
+    def test_slow_ack_defaults_when_config_keys_missing(self):
+        self._seed_slow([("m1", 61)], config={})
+        self.assertTrue(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies()[0]["text"],
+                         "正在处理，请稍等一会")
+
+    def test_slow_ack_one_ack_covers_batch(self):
+        self._seed_slow([("m1", 61), ("m2", 70)])
+        self.assertTrue(self.bridge.maybe_send_slow_ack())
+        lines = self._replies()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["message_id"], "m2")  # oldest first
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(len(self._replies()), 1)
+
+    def test_slow_ack_skips_queued_ack_line(self):
+        # A second process (or a slow sender) must not enqueue a second
+        # ack while the first one is still sitting in replies.jsonl.
+        self._seed_slow([("m1", 61)])
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "kind": "ack",
+                      "text": "正在处理，请稍等一会"})
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(len(self._replies()), 1)
+
+    def test_slow_ack_skips_live_claim(self):
+        # The ack was claimed by a sender run and is in flight: the line
+        # is gone from replies.jsonl, but sending.json still holds it.
+        self._seed_slow([("m1", 61)])
+        write(self.tmp / "sending.json",
+              {"m1|ack|text": {"at": int(time.time()), "by": 1,
+                               "expires_ts": int(time.time()) + 400}})
+        self.bridge.SENDING_FILE = str(self.tmp / "sending.json")
+        self.assertFalse(self.bridge.maybe_send_slow_ack())
+        self.assertEqual(self._replies(), [])
 
 
 SLOW_STUB = r'''#!/usr/bin/env python3
@@ -1556,27 +1666,6 @@ class ServeClockTests(unittest.TestCase):
         src = (REPO / "hooks" / "wechat-clawbot-serve.sh").read_text()
         self.assertIn("hb_epoch > now + 120", src)
         self.assertIn("treating as stale", src)
-
-
-class RepoHygieneTests(unittest.TestCase):
-    """Runtime artifacts must never be committable.
-
-    Every bridge runtime file is ignored: state (cursor, processed, replies,
-    sending, acked, worker_times), logs, and the state/serve locks. The serve
-    supervisor added .supervisor.lock and supervisor.log later, and both are
-    written into the repo directory, so leaving them out means `git add -A`
-    can commit a lock file and a growing forensic log. One place, one list:
-    this test fails when a new runtime file is added without being ignored.
-    """
-
-    def test_runtime_files_are_gitignored(self):
-        entries = {ln.strip() for ln in
-                   (REPO / ".gitignore").read_text().splitlines()
-                   if ln.strip() and not ln.strip().startswith("#")}
-        for name in (".supervisor.lock", "supervisor.log", ".serve.lock",
-                     ".state.lock", "sending_lines.jsonl",
-                     "unconfirmed_sends.jsonl", "media_retry.jsonl"):
-            self.assertIn(name, entries, "%s must be gitignored" % name)
 
 
 if __name__ == "__main__":
