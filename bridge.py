@@ -35,6 +35,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -192,6 +193,7 @@ def _beat_if_due(last, secs):
 
 
 MIN_FREE_MB = 50
+ACKED_FILE = os.path.join(BASE_DIR, "acked.json")
 REPLIES_FILE = os.path.join(BASE_DIR, "replies.jsonl")
 SEND_LOG = os.path.join(BASE_DIR, "send.log")
 SEND_REPLIES = os.path.join(BASE_DIR, "send_replies.py")
@@ -207,6 +209,16 @@ def _cfg_bool(key, default=True):
         with open(CONFIG_FILE, encoding="utf-8") as f:
             val = json.load(f).get(key, default)
         return bool(val)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return default
+
+
+def _cfg_str(key, default):
+    """Read a non-empty string from bridge_config.json, falling back quietly."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            val = json.load(f).get(key, default)
+        return val if isinstance(val, str) and val.strip() else default
     except (OSError, ValueError, TypeError, AttributeError):
         return default
 def _free_mb(path=BASE_DIR):
@@ -373,6 +385,204 @@ def enqueue_ack(mid, count=1):
                        "text": text}, ensure_ascii=False)
     return _with_retry("ack enqueue", lambda: _append_locked(REPLIES_FILE, line),
                        attempts=2)
+
+
+# --- Slow ack (2026-12-10, user decision 18:44) -------------------------
+# A message that is still unprocessed ack_slow_secs (60 s) after it
+# arrived gets ONE "正在处理，请稍等一会" (kind=ack, non-terminal, never
+# marks processed). Messages answered within 60 s get nothing.
+# Unlike ack_immediate this is not a confirmation on every message, so
+# ack_immediate stays false. No status lines, no typing.
+#
+# Timing: the serve loop long-polls getUpdates for up to 35 s, so a check
+# once per poll iteration would fire as late as ~95 s after arrival.
+# A daemon thread checks every 10 s instead, so the ack lands at 60-70 s,
+# and it never blocks the poll loop, never wakes a worker, and never holds
+# the state lock across a sleep (enqueue is one flocked append, the send
+# is fire-and-forget via trigger_sender, exactly like the immediate ack).
+# A failed enqueue/send is only logged, never retried.
+ACK_SLOW_DEFAULT_SECS = 60
+ACK_SLOW_DEFAULT_TEXT = "正在处理，请稍等一会"
+# message_ids already slow-acked in this serve process. acked.json (written
+# by send_replies.py after a successful ack send) is the durable dedupe;
+# this set only closes the gap between enqueue and that send, so a 10 s
+# tick cannot enqueue the same ack twice.
+_slow_acked = set()
+
+
+def _load_id_set(path):
+    """IDs from a JSON list file, or None if the file is missing/corrupt.
+
+    Missing is not an error for acked.json (no ack ever sent); a corrupt
+    processed.json must fail closed (returning [] would re-ack messages
+    that may already have been answered), so callers treat None as
+    "do not slow-ack anything this tick".
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return set(str(x) for x in data)
+
+
+def _pending_mids(now):
+    """Message_ids with a reply line queued or a live send claim.
+
+    Covers the gap between a slow ack being enqueued and acked.json
+    recording it (and the same gap for a final reply that is about to
+    land): a second slow ack must not be enqueued while the first one,
+    or the final answer, is still in flight. A claim counts as live
+    while its expires_ts is in the future; a claim without one falls
+    back to at + 480 s (the old claim TTL).
+    """
+    pending = set()
+    try:
+        with open(REPLIES_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("message_id"):
+                    pending.add(str(entry["message_id"]))
+    except OSError:
+        pass
+    try:
+        with open(SENDING_FILE, encoding="utf-8") as f:
+            sending = json.loads(f.read() or "{}")
+    except (OSError, ValueError):
+        sending = {}
+    if isinstance(sending, dict):
+        for key, val in sending.items():
+            if "|" not in key or not isinstance(val, dict):
+                continue
+            try:
+                exp = val.get("expires_ts") or (int(val.get("at") or 0) + 480)
+            except (TypeError, ValueError):
+                continue
+            if exp > now:
+                pending.add(key.split("|", 1)[0])
+    return pending
+
+
+def slow_ack_candidates(now=None):
+    """Oldest-first message_ids due a slow ack right now.
+
+    Due = in inbox.jsonl, not in processed.json, not in acked.json, not
+    already slow-acked in this process, not already queued or being sent,
+    and ts at least ack_slow_secs old. Entries without a usable ts, or
+    with a future ts (clock skew), are never due. Pure: reads files,
+    changes nothing.
+    """
+    now = int(now if now is not None else time.time())
+    slow_secs = _cfg_int("ack_slow_secs", ACK_SLOW_DEFAULT_SECS)
+    processed = _load_id_set(PROCESSED_FILE)
+    if processed is None and os.path.exists(PROCESSED_FILE):
+        return []
+    if processed is None:
+        processed = set()
+    acked = _load_id_set(ACKED_FILE)
+    if acked is None and os.path.exists(ACKED_FILE):
+        return []
+    if acked is None:
+        acked = set()
+    earliest = {}
+    try:
+        with open(INBOX_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                mid = entry.get("message_id")
+                ts = entry.get("ts")
+                if not mid or not isinstance(ts, (int, float)):
+                    continue
+                mid = str(mid)
+                if mid not in earliest or ts < earliest[mid]:
+                    earliest[mid] = ts
+    except OSError:
+        return []
+    pending = _pending_mids(now)
+    due = [mid for mid, ts in earliest.items()
+           if ts <= now and now - ts >= slow_secs
+           and mid not in processed and mid not in acked
+           and mid not in _slow_acked and mid not in pending]
+    due.sort(key=lambda m: earliest[m])
+    return due
+
+
+def enqueue_slow_ack(mid):
+    """Queue the slow ack line (kind=ack) for one message."""
+    text = _cfg_str("ack_slow_text", ACK_SLOW_DEFAULT_TEXT)
+    line = json.dumps({"message_id": str(mid), "kind": "ack",
+                       "text": text}, ensure_ascii=False)
+    return _with_retry("slow ack enqueue",
+                       lambda: _append_locked(REPLIES_FILE, line),
+                       attempts=2)
+
+
+def maybe_send_slow_ack(now=None):
+    """Send one slow ack for the oldest due message, if any.
+
+    One ack covers the whole waiting batch (all due mids are marked
+    covered, so a second message in the same batch does not get its own
+    copy). Returns True only when an ack was enqueued and the sender
+    was triggered. Never raises; a failed enqueue unmarks the batch so
+    a later tick can retry once.
+    """
+    try:
+        due = slow_ack_candidates(now)
+    except Exception as e:
+        log("slow-ack scan failed (ignored): %s" % e)
+        return False
+    if not due:
+        return False
+    for mid in due:
+        _slow_acked.add(mid)
+    if enqueue_slow_ack(due[0]):
+        log("slow ack queued for %s (%d message(s) waiting)" % (due[0], len(due)))
+        trigger_sender()
+        return True
+    for mid in due:
+        _slow_acked.discard(mid)
+    return False
+
+
+def _slow_ack_loop():
+    """Daemon watcher: check every 10 s until serve is asked to stop."""
+    while not stop_requested:
+        for _ in range(10):
+            if stop_requested:
+                return
+            time.sleep(1)
+        try:
+            maybe_send_slow_ack()
+        except Exception as e:
+            log("slow-ack check failed (ignored): %s" % e)
+
+
+def _start_slow_ack_thread():
+    """Start the slow-ack watcher thread; never fatal if it cannot start."""
+    try:
+        thread = threading.Thread(target=_slow_ack_loop, name="slow-ack",
+                                  daemon=True)
+        thread.start()
+        log("slow-ack watcher started (ack_slow_secs=%d)"
+            % _cfg_int("ack_slow_secs", ACK_SLOW_DEFAULT_SECS))
+        return thread
+    except Exception as e:
+        log("slow-ack thread failed to start (continuing without it): %s" % e)
+        return None
 # Popened sender children. serve is long-lived, so a child we never wait()
 # for becomes a zombie until serve exits. We cannot use SIGCHLD=SIG_IGN: that
 # would make every subprocess.run() (send_line, openssl AES, run_script) fail
@@ -696,6 +906,7 @@ def cmd_serve(args):
     # confirmation on every message is noise"). This used to default True,
     # so a missing or corrupt config silently turned the ack back on.
     ack_immediate = _cfg_bool("ack_immediate", False)
+    _start_slow_ack_thread()
     # Backoff for "client-side write failed, retry this batch". Separate from
     # the poll backoff: a full disk must not turn into a hot loop of
     # getUpdates calls that re-deliver the same batch dozens of times a second.
@@ -1560,6 +1771,7 @@ def main():
         m.add_argument("--file", required=True)
     sub.add_parser("status", help="show login state and queue counts")
     sub.add_parser("maintain", help="archive processed inbox lines, prune old images")
+    sub.add_parser("slow-ack", help="send one slow ack if a message waited over ack_slow_secs")
     args = ap.parse_args()
     if args.cmd == "login":
         return cmd_login(args)
@@ -1577,6 +1789,11 @@ def main():
         return cmd_status(args)
     if args.cmd == "maintain":
         return cmd_maintain(args)
+    if args.cmd == "slow-ack":
+        # Best effort, exit 0 either way: the serve thread is the real
+        # path; this entry point is for manual runs and offline checks.
+        print("slow_ack_sent: %s" % maybe_send_slow_ack())
+        return 0
     return 2
 
 
