@@ -14,5 +14,8 @@
   "images_ttl_days": 7,
   "ack_immediate": false,
   "_comment_ack": "ack_immediate=true 时 bridge.py serve 在消息落 inbox 的瞬间把 kind=ack 写进 replies.jsonl 并拉起 send_replies.py；设 false 直接关掉确认（2026-12-02 用户定：每次都发没意义）。本分支的 hook 已删 ack 段，没有可回退的旧 ack 路径。",
+  "ack_slow_secs": 60,
+  "ack_slow_text": "正在处理，请稍等一会",
+  "_comment_ack_slow": "慢确认（2026-12-10 18:44 用户定）：消息进 inbox 超过 ack_slow_secs 还没回，serve 的守护线程就只发一次 ack_slow_text（kind=ack，不标 processed）；60 秒内回了的不发；每条消息最多一次。ack_immediate 保持 false，不改成每条都确认。",
   "linger_heartbeat_secs": 30
 }
