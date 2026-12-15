@@ -36,7 +36,9 @@
 
 详细流程、文件说明见 [docs/STATE.md](docs/STATE.md)。改造分析与方案见 [docs/remodel-plan.md](docs/remodel-plan.md)。
 
-## 分支
+## 分支历史
+
+以下分支的内容已全部合入 `main`，12 个旧分支已于 2026-12-15 删除，仓库现在只留 `main`。其中 `fix/leftover-issues` 最后一个未合并提交（.gitignore 补 supervisor 锁文件与日志、仓库卫生测试、README 合并状态修正）也在同日合入。以下列表保留作历史记录，方案文档仍在 `docs/` 下。
 
 - `feat/ack-status-observability`：即时确认、状态汇报、5s 轮询、抑唤修复、serve 取证。
   方案见 [docs/plan-ack-status-observability.md](docs/plan-ack-status-observability.md)。
