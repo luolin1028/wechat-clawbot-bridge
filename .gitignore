@@ -20,6 +20,8 @@ send.log
 bridge.log
 .state.lock
 .serve.lock
+.supervisor.lock
+supervisor.log
 
 # Backups + local test artifacts
 *.bak-*

@@ -47,8 +47,11 @@
   看门狗抑唤 600→180、worker 启动打点、serve 暂停期间心跳，并附离线测试与书面结论。
   见 [docs/SOLUTION.md](docs/SOLUTION.md)。以上三支已于 2026-12-02 合进 `main` 并部署到运行机。
 - `fix/leftover-issues`：serve 写保护、systemd 监督、消息段异常隔离、ack 前移到落 inbox 即时。
-  方案见 [docs/plan-leftover-issues.md](docs/plan-leftover-issues.md)。**2026-12-06 已部署到运行机，但尚未合入
-  `main`**（领先 4 个提交：单实例锁、消息循环内心跳、stale 回退值统一）。在合入前，`main` 上没有单实例锁。
+  方案见 [docs/plan-leftover-issues.md](docs/plan-leftover-issues.md)。2026-12-06 部署到运行机，
+  2026-12-07 已合入 `main`（连同后续提交：单实例锁与 drain 等待、消息循环内心跳、`stale_secs`
+  回退值统一 120、按媒体/文本分档的认领租期、发送 journal 与崩溃留痕、混合失败关单加
+  `media_retry.jsonl` 独立重试队列），随后并入 send 层拆分（`send_state` / `send_claim` /
+  `send_deliver` / `send_settle`）与 `serve_supervisor.sh` 监督。
 - `fix/rescue-lease-and-send-durability`（基于 `fix/leftover-issues`）：心跳租约（`--for`）修长调用被
   误判、`reply_and_linger.py` 后台心跳与按批次发送超时、三处原子写补 fsync、serve 写失败独立退避、
   linger 交接失败回落唤醒。方案与验证见 [docs/plan-rescue-lease.md](docs/plan-rescue-lease.md)。
