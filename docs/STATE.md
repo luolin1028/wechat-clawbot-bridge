@@ -5,6 +5,8 @@ openclaw-weixin (iLink) protocol, from the official protocol doc
 (`Tencent/openclaw-weixin`, `docs/protocol.md`).
 Base URL: `https://ilinkai.weixin.qq.com`.
 
+Branch status (2026-12-15): all 12 historical branches were merged into `main` (the last unmerged commit on `fix/leftover-issues` included) and deleted; only `main` remains. Branch names mentioned below are historical.
+
 ## Files
 
 - `bridge.py` — the bridge. Commands: `login`, `wait-login`, `serve`,
