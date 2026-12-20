@@ -374,6 +374,24 @@ def _sd_notify(message):
     except OSError as e:
         log("sd_notify failed: %s" % e)
         return False
+def _torn_tail(fd):
+    """True when the file does not end in a newline (a torn last write).
+
+    A write that fails half way (ENOSPC is the realistic case: the disk
+    fills, write() stores part of the line and raises) leaves a fragment
+    with no newline. _with_retry then appends the whole line again, glued
+    onto that fragment: one unparseable line, every reader skips it, and
+    the message is gone while serve believes the append succeeded and
+    advances the cursor. Starting a new line first sacrifices only the
+    fragment.
+    """
+    try:
+        size = os.fstat(fd).st_size
+        return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+    except OSError:
+        return False
+
+
 def _append_locked(path, line):
     """Append one line under the shared .state.lock, fsynced.
     send_replies.py truncates replies.jsonl while holding this lock; an
@@ -382,8 +400,9 @@ def _append_locked(path, line):
     fd = os.open(STATE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with open(path, "a+", encoding="utf-8") as f:
+            prefix = "\n" if _torn_tail(f.fileno()) else ""
+            f.write(prefix + line + "\n")
             f.flush()
             os.fsync(f.fileno())
     finally:

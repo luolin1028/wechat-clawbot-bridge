@@ -667,6 +667,34 @@ class ServeWritePathTests(unittest.TestCase):
         self.bridge._slow_acked.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_append_after_torn_write_keeps_the_new_line(self):
+        """A half-written line (ENOSPC) must not swallow the next append.
+
+        Before: the retried line was glued onto the fragment, json.loads
+        failed on the merged line and the message vanished, while serve
+        counted the append as a success and moved the cursor on."""
+        self.bridge.STATE_LOCK = str(self.tmp / ".state.lock")
+        inbox = self.tmp / "inbox.jsonl"
+        inbox.write_text('{"message_id": "m1", "from_user_id": "u", "con',
+                         encoding="utf-8")
+        entry = {"message_id": "m1", "from_user_id": "u",
+                 "context_token": "t", "text": "hi", "ts": 1}
+        self.bridge._append_locked(str(inbox), json.dumps(entry))
+        rows = []
+        for line in inbox.read_text(encoding="utf-8").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+        self.assertEqual(rows, [entry])
+
+    def test_append_to_clean_file_adds_no_blank_line(self):
+        self.bridge.STATE_LOCK = str(self.tmp / ".state.lock")
+        path = self.tmp / "replies.jsonl"
+        self.bridge._append_locked(str(path), '{"a": 1}')
+        self.bridge._append_locked(str(path), '{"a": 2}')
+        self.assertEqual(path.read_text(), '{"a": 1}\n{"a": 2}\n')
+
     def test_with_retry_survives_oserror(self):
         calls = {"n": 0}
 
@@ -1172,6 +1200,17 @@ class SendDurabilityTests(unittest.TestCase):
                                        "expires_ts": now + 600}})
         claimed, busy = send_deliver.claim_media_retry_entries([entry])
         self.assertEqual((claimed, len(busy)), ([], 1))
+
+    def test_journal_append_after_torn_write_keeps_records(self):
+        Path(self.st.JOURNAL).write_text('{"ckey": "m0|final|text", "sta')
+        self.assertTrue(self.sr.journal_append(
+            [{"ckey": "m1|final|text", "state": "claimed", "at": 1}]))
+        self.assertEqual([r["ckey"] for r in self.st.read_lines(self.st.JOURNAL)],
+                         ["m1|final|text"])
+        Path(self.st.UNCONFIRMED).write_text('{"message_id": "m0", "te')
+        self.assertTrue(self.st.append_unconfirmed([{"message_id": "m1"}]))
+        self.assertEqual(self.st.read_lines(self.st.UNCONFIRMED),
+                         [{"message_id": "m1"}])
 
     def test_media_retry_queue_merges_duplicates(self):
         self.sr.queue_media_retry(self._parked("m9"), rc=2)
