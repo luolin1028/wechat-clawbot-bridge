@@ -645,9 +645,22 @@ class ServeWritePathTests(unittest.TestCase):
                         "SERVE_LOCK", "CONFIG_FILE", "INBOX_FILE",
                         "PROCESSED_FILE", "ACKED_FILE", "LOG_FILE",
                         "SENDING_FILE", "SEND_LOG", "SEND_REPLIES")}
+        # Every test here can log (_with_retry, acquire_serve_lock, slow
+        # ack): never let that land in the repo's own bridge.log.
+        bridge.LOG_FILE = str(self.tmp / "bridge.log")
         bridge._slow_acked.clear()
 
     def tearDown(self):
+        # trigger_sender() Popens children and leaves them for serve's
+        # loop to reap; a test has no loop, so wait for them here (they
+        # were the "subprocess is still running" ResourceWarnings).
+        while self.bridge._sender_children:
+            proc = self.bridge._sender_children.pop()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         for name, value in self._saved.items():
             setattr(self.bridge, name, value)
         self.bridge._slow_acked.clear()
@@ -1459,15 +1472,21 @@ class IdentityAndProbeTests(unittest.TestCase):
         import send_state  # noqa: E402
         self.bridge = bridge
         self.st = send_state
-        self._saved = {n: getattr(send_state, n) for n in ("UNCONFIRMED",)}
+        self._saved = {n: getattr(send_state, n)
+                       for n in ("UNCONFIRMED", "JOURNAL")}
         self._saved["MEDIA_PROBE"] = bridge.MEDIA_PROBE
+        self._saved["LOG_FILE"] = bridge.LOG_FILE
         send_state.UNCONFIRMED = str(self.tmp / "unconfirmed.jsonl")
+        # recover_journal appends to the journal: the live one is the
+        # crash-forensics log and must never get a test's fake m20 row.
+        send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
         bridge.MEDIA_PROBE = str(self.tmp / "probe.jsonl")
+        bridge.LOG_FILE = str(self.tmp / "bridge.log")
 
     def tearDown(self):
         for name, value in self._saved.items():
-            if name == "MEDIA_PROBE":
-                self.bridge.MEDIA_PROBE = value
+            if name in ("MEDIA_PROBE", "LOG_FILE"):
+                setattr(self.bridge, name, value)
             else:
                 setattr(self.st, name, value)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1613,7 +1632,7 @@ class RetryQueueSelfContainedTests(unittest.TestCase):
         old_img = os.path.join(self.bridge.IMAGES_DIR, "m9_0.jpg")
         old_other = os.path.join(self.bridge.IMAGES_DIR, "gone_0.jpg")
         for f in (old_img, old_other):
-            open(f, "wb").write(b"x")
+            Path(f).write_bytes(b"x")
             os.utime(f, (time.time() - 30 * 86400,) * 2)
         write(self.tmp / "to_reply.json",
               [{"message_id": "m9", "image_paths": [old_img]}])
@@ -1666,6 +1685,31 @@ class ServeClockTests(unittest.TestCase):
         src = (REPO / "hooks" / "wechat-clawbot-serve.sh").read_text()
         self.assertIn("hb_epoch > now + 120", src)
         self.assertIn("treating as stale", src)
+
+
+# --- Repo isolation guard ---------------------------------------------------
+# The bridge runs from its own checkout, so the repo directory IS the live
+# state directory (bridge.log, sending_lines.jsonl, replies.jsonl ...).
+# Running the tests on the live box must never touch it. Snapshot the
+# top-level entries before any test and fail the run if one appeared.
+_REPO_SNAPSHOT = None
+
+
+def _repo_entries():
+    return {p.name for p in REPO.iterdir()
+            if p.name not in ("__pycache__", ".git")}
+
+
+def setUpModule():
+    global _REPO_SNAPSHOT
+    _REPO_SNAPSHOT = _repo_entries()
+
+
+def tearDownModule():
+    leaked = sorted(_repo_entries() - (_REPO_SNAPSHOT or set()))
+    if leaked:
+        raise AssertionError(
+            "tests wrote into the repo (live state dir): %s" % ", ".join(leaked))
 
 
 if __name__ == "__main__":
