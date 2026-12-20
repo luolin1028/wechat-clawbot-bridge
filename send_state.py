@@ -379,6 +379,8 @@ def _find_and_mark_lost(now):
                     rec = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(rec, dict):
+                    continue   # would raise and block every sender run
                 key = rec.get("ckey")
                 if key:
                     states[key] = rec

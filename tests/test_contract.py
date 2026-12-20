@@ -98,6 +98,23 @@ class BridgeTest(unittest.TestCase):
             "ts": int(time.time()),
         })
 
+    # ----- non-object rows ----------------------------------------------
+    def test_non_object_rows_do_not_block_the_pipeline(self):
+        """A JSONL row that parses but is not an object (e.g. `[1]`) used
+        to raise AttributeError in load_lookup, recover_journal,
+        prepare_reply and linger_watch: one bad row blocked every send."""
+        (self.tmp / "inbox.jsonl").write_text("[1]\n", encoding="utf-8")
+        self.seed_message("m1")
+        (self.tmp / "sending_lines.jsonl").write_text('"x"\n',
+                                                      encoding="utf-8")
+        self.assertEqual(self.run_py("prepare_reply.py").returncode, 0)
+        watch = self.run_py("linger_watch.py", "0.2", "0.05")
+        self.assertEqual(self.out_json(watch)["found_new_unprocessed"], ["m1"])
+        append_jsonl(self.tmp / "replies.jsonl",
+                     {"message_id": "m1", "text": "hi"})
+        data = self.out_json(self.run_py("send_replies.py"))
+        self.assertEqual(data["sent"], ["m1"])
+
     # ----- linger_watch -------------------------------------------------
     def test_linger_reports_existing_unprocessed_immediately(self):
         """The 08:56 miss: a follow-up already in inbox at start must be
@@ -687,6 +704,27 @@ class ServeWritePathTests(unittest.TestCase):
             except ValueError:
                 continue
         self.assertEqual(rows, [entry])
+
+    def test_slow_ack_and_compaction_skip_non_object_rows(self):
+        for n in ("INBOX_FILE", "PROCESSED_FILE", "ACKED_FILE",
+                  "REPLIES_FILE", "SENDING_FILE", "STATE_LOCK",
+                  "MEDIA_RETRY_FILE", "TO_REPLY_FILE", "INBOX_OLD"):
+            if n not in self._saved:
+                self._saved[n] = getattr(self.bridge, n)
+            setattr(self.bridge, n,
+                    str(self.tmp / getattr(self.bridge, n).split("/")[-1]))
+        old = int(time.time()) - 600
+        Path(self.bridge.INBOX_FILE).write_text(
+            '[1]\n' + json.dumps({"message_id": "m1", "ts": old}) + "\n",
+            encoding="utf-8")
+        write(self.bridge.PROCESSED_FILE, [])
+        self.assertEqual(self.bridge.slow_ack_candidates(), ["m1"])
+        saved = self.bridge.INBOX_COMPACT_MIN_LINES
+        self.bridge.INBOX_COMPACT_MIN_LINES = 1
+        self.addCleanup(setattr, self.bridge, "INBOX_COMPACT_MIN_LINES", saved)
+        write(self.bridge.PROCESSED_FILE, ["m1"])
+        self.assertEqual(self.bridge.compact_inbox(), 1)
+        self.assertEqual(Path(self.bridge.INBOX_FILE).read_text(), "[1]\n")
 
     def test_append_to_clean_file_adds_no_blank_line(self):
         self.bridge.STATE_LOCK = str(self.tmp / ".state.lock")

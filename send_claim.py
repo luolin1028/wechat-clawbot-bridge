@@ -79,6 +79,10 @@ def load_lookup():
                     e = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(e, dict):
+                    # One non-object row used to raise AttributeError here
+                    # and abort every send_replies.py run until removed.
+                    continue
                 mid = e.get("message_id")
                 if mid and str(mid) not in lookup:
                     lookup[str(mid)] = (e.get("from_user_id", ""),

@@ -560,6 +560,8 @@ def slow_ack_candidates(now=None):
                     entry = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(entry, dict):
+                    continue   # would abort the whole slow-ack scan
                 mid = entry.get("message_id")
                 ts = entry.get("ts")
                 if not mid or not isinstance(ts, (int, float)):
@@ -1653,6 +1655,9 @@ def compact_inbox():
                 obj = json.loads(line)
             except ValueError:
                 kept.append(line)  # unparseable: never drop
+                continue
+            if not isinstance(obj, dict):
+                kept.append(line)  # not a message row: never drop either
                 continue
             mid = str(obj.get("message_id") or "")
             if mid and mid in processed and mid not in protected:
