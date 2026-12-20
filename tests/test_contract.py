@@ -1212,6 +1212,33 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertEqual(self.st.read_lines(self.st.UNCONFIRMED),
                          [{"message_id": "m1"}])
 
+    def test_concurrent_recovery_reports_a_lost_claim_once(self):
+        """Two senders starting together must not both report one loss."""
+        import threading
+        now = int(time.time())
+        self.sr.journal_append([
+            {"ckey": "m1|final|text", "state": "claimed", "at": now - 1000,
+             "expires_ts": now - 500, "pid": 999999,
+             "message_id": "m1", "kind": "final", "text": "hi"}])
+        real = self.st._pid_alive
+
+        def slow_pid_alive(pid):
+            time.sleep(0.3)   # widen the read-then-mark window
+            return real(pid)
+        self.st._pid_alive = slow_pid_alive
+        self.addCleanup(setattr, self.st, "_pid_alive", real)
+        results = []
+        threads = [threading.Thread(
+            target=lambda: results.append(self.sr.recover_journal(now)))
+            for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sorted(len(r) for r in results), [0, 1])
+        lines = Path(self.st.UNCONFIRMED).read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+
     def test_media_retry_queue_merges_duplicates(self):
         self.sr.queue_media_retry(self._parked("m9"), rc=2)
         self.sr.queue_media_retry(self._parked("m9"), rc=-1)
@@ -1675,13 +1702,15 @@ class IdentityAndProbeTests(unittest.TestCase):
         self.bridge = bridge
         self.st = send_state
         self._saved = {n: getattr(send_state, n)
-                       for n in ("UNCONFIRMED", "JOURNAL")}
+                       for n in ("UNCONFIRMED", "JOURNAL", "LOCK")}
         self._saved["MEDIA_PROBE"] = bridge.MEDIA_PROBE
         self._saved["LOG_FILE"] = bridge.LOG_FILE
         send_state.UNCONFIRMED = str(self.tmp / "unconfirmed.jsonl")
         # recover_journal appends to the journal: the live one is the
         # crash-forensics log and must never get a test's fake m20 row.
         send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
+        # recover_journal now marks losses under .state.lock.
+        send_state.LOCK = str(self.tmp / ".state.lock")
         bridge.MEDIA_PROBE = str(self.tmp / "probe.jsonl")
         bridge.LOG_FILE = str(self.tmp / "bridge.log")
 
