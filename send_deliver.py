@@ -78,11 +78,10 @@ def queue_media_retry(rows, rc=None, lookup=None):
     index = {}
     for e in entries:
         if isinstance(e, dict) and e.get("message_id"):
-            index[(str(e["message_id"]), e.get("kind"),
-                   e.get("media_cmd"))] = e
+            index[_queue_key(e)] = e
     now = int(time.time())
     for r in rows:
-        key = (str(r["message_id"]), r.get("kind"), r.get("media_cmd"))
+        key = _queue_key(r)
         e = index.get(key)
         if e is None:
             e = {"message_id": str(r["message_id"]), "kind": r.get("kind"),
@@ -101,12 +100,40 @@ def queue_media_retry(rows, rc=None, lookup=None):
     return entries
 
 def media_retry_key(entry):
+    """Claim key for one parked line in sending.json.
+
+    Media keys carry the path, like claim_key does for replies.jsonl: two
+    images parked for one message are two sends. Without the path both
+    shared one claim, so the second was always "busy" behind the first.
+    """
+    mid = str(entry.get("message_id"))
+    cmd = entry.get("media_cmd")
+    if cmd:
+        return "%s|retry|%s|%s" % (mid, cmd, entry.get("media_path") or "")
+    return "%s|retry|text" % mid
+
+
+def _legacy_retry_key(entry):
+    """The pre-2026-12-20 claim key (no media path).
+
+    Still honoured as "busy" so a sender started from the old code and one
+    from the new code cannot both retry the same line during a deploy.
+    """
     return "%s|retry|%s" % (str(entry.get("message_id")),
                             entry.get("media_cmd") or "text")
 
+
 def _queue_key(entry):
+    """Identity of one parked line: message, kind, media command AND path.
+
+    The path used to be missing, so when a reply's text went out but two of
+    its images failed, the second image merged into the first image's row
+    and was never retried, never reported, and the message was closed:
+    a silent loss.
+    """
     return (str(entry.get("message_id")), entry.get("kind"),
-            entry.get("media_cmd"))
+            entry.get("media_cmd"),
+            (entry.get("media_path") or "") if entry.get("media_cmd") else "")
 
 def split_retry_rows(rows, mixed):
     """Split failed terminal rows into (park, keep) for a mixed failure.
@@ -181,7 +208,7 @@ def drain_media_retry(lookup, send=None, claim=False):
             # Sending now would deliver it twice; leave it to the owner.
             continue
         rc = send(e, contact)
-        st.journal_append([{"ckey": "%s|retry" % mid, "at": int(time.time()),
+        st.journal_append([{"ckey": media_retry_key(e), "at": int(time.time()),
                          "state": {0: "sent", 3: "unknown"}.get(rc, "failed")}])
         if rc in (0, 3):
             sent_ids.append(mid)
@@ -255,7 +282,7 @@ def claim_media_retry_entries(entries):
             if not isinstance(e, dict) or not e.get("message_id"):
                 continue
             ckey = media_retry_key(e)
-            if ckey in sending:
+            if ckey in sending or _legacy_retry_key(e) in sending:
                 skipped.append(e)
                 continue
             sending[ckey] = {"at": now, "by": os.getpid(),

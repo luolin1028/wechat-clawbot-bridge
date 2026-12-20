@@ -1120,6 +1120,59 @@ class SendDurabilityTests(unittest.TestCase):
                  "media_cmd": "send-image", "media_path": "/tmp/%s.png" % mid,
                  "text": ""}]
 
+    def _two_failed_images(self):
+        rows = []
+        for path in ("/tmp/a.png", "/tmp/b.png"):
+            rows.append({"message_id": "m1", "kind": "final", "text": "",
+                         "media_cmd": "send-image", "media_path": path,
+                         "ckey": "m1|final|send-image|%s" % path})
+        return rows
+
+    def test_mixed_failure_parks_every_failed_image(self):
+        """Text went out, two images failed: both must be parked.
+
+        The queue key had no media path, so the second image merged into
+        the first one's row; the message was closed and b.png was never
+        retried or reported (reproduced against main 750aa57)."""
+        import send_settle
+        write(self.tmp / "processed.json", [])
+        text = {"message_id": "m1", "kind": "final", "text": "hi",
+                "media_cmd": None, "media_path": "", "ckey": "m1|final|text"}
+        images = self._two_failed_images()
+        send_settle.settle([text] + images, ["m1"], [], ["m1", "m1"], [],
+                           images, lookup={"m1": ("u1", "tok1")})
+        parked = sorted(e["media_path"] for e in self.sr.load_media_retry())
+        self.assertEqual(parked, ["/tmp/a.png", "/tmp/b.png"])
+        self.assertEqual(load(self.tmp / "processed.json"), ["m1"])
+
+    def test_drain_sends_each_parked_image_of_one_message(self):
+        import send_deliver
+        self.sr.queue_media_retry(self._two_failed_images(), rc=2,
+                                  lookup={"m1": ("u1", "tok1")})
+        sent = []
+
+        def fake_send(entry, contact):
+            sent.append(entry["media_path"])
+            return 0
+        ids, kept, dropped = send_deliver.drain_media_retry(
+            {}, send=fake_send, claim=True)
+        self.assertEqual(sorted(sent), ["/tmp/a.png", "/tmp/b.png"])
+        self.assertEqual((kept, dropped), ([], []))
+        self.assertEqual(self.sr.load_media_retry(), [])
+        self.assertEqual(load(self.tmp / "sending.json"), {})
+
+    def test_legacy_retry_claim_still_blocks(self):
+        """A claim written by the old code (no path in the key) must still
+        mark the line busy, so a mixed-version deploy cannot double-send."""
+        import send_deliver
+        entry = self._two_failed_images()[0]
+        now = int(time.time())
+        write(self.tmp / "sending.json",
+              {"m1|retry|send-image": {"at": now, "by": 1,
+                                       "expires_ts": now + 600}})
+        claimed, busy = send_deliver.claim_media_retry_entries([entry])
+        self.assertEqual((claimed, len(busy)), ([], 1))
+
     def test_media_retry_queue_merges_duplicates(self):
         self.sr.queue_media_retry(self._parked("m9"), rc=2)
         self.sr.queue_media_retry(self._parked("m9"), rc=-1)
