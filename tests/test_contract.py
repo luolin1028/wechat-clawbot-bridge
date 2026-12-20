@@ -698,6 +698,27 @@ class ServeWritePathTests(unittest.TestCase):
         saved = json.loads(Path(self.bridge.CURSOR_FILE).read_text())
         self.assertEqual(saved["get_updates_buf"], "old-buf")
 
+    def test_remember_seen_prunes_oldest_not_random(self):
+        seen = {}
+        for i in range(self.bridge.SEEN_MAX + 1):
+            seen = self.bridge.remember_seen(seen, "id%05d" % i)
+        ids = list(seen)
+        self.assertEqual(len(ids), self.bridge.SEEN_KEEP)
+        # The newest ids survive, in arrival order; the oldest are gone.
+        newest = ["id%05d" % i for i in range(self.bridge.SEEN_MAX + 1)]
+        self.assertEqual(ids, newest[-self.bridge.SEEN_KEEP:])
+        self.assertNotIn("id00000", seen)
+
+    def test_commit_batch_saves_newest_seen_ids_not_largest(self):
+        self.bridge.CURSOR_FILE = str(self.tmp / "cursor.json")
+        # Arrival order deliberately not sorted: "9" sorts after "10".
+        seen = dict.fromkeys(["9"] + [str(10 + i) for i in range(1000)])
+        self.bridge.commit_batch("c", "c2", seen)
+        saved = json.loads(Path(self.bridge.CURSOR_FILE).read_text())
+        self.assertEqual(len(saved["seen_ids"]), 1000)
+        self.assertNotIn("9", saved["seen_ids"])        # oldest dropped
+        self.assertEqual(saved["seen_ids"][-1], "1009")  # newest kept last
+
     def test_enqueue_ack_batches_one_line_with_count(self):
         self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")
         self.bridge.STATE_LOCK = str(self.tmp / ".state.lock")
