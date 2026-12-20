@@ -1099,8 +1099,11 @@ class SendDurabilityTests(unittest.TestCase):
         send_state.ACKED = str(self.tmp / "acked.json")
 
     def tearDown(self):
+        # The paths were saved from send_state, so restore them there.
+        # (This used to setattr on send_replies, which left send_state
+        # pointing at this test's deleted temp dir for every later test.)
         for name, value in self._saved.items():
-            setattr(self.sr, name, value)
+            setattr(self.st, name, value)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_claim_ttl_covers_whole_batch(self):
