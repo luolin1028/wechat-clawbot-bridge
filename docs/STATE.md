@@ -5,7 +5,7 @@ openclaw-weixin (iLink) protocol, from the official protocol doc
 (`Tencent/openclaw-weixin`, `docs/protocol.md`).
 Base URL: `https://ilinkai.weixin.qq.com`.
 
-Branch status (2026-12-15): all 12 historical branches were merged into `main` (the last unmerged commit on `fix/leftover-issues` included) and deleted; only `main` remains. Branch names mentioned below are historical.
+Branch status (2026-12-20): all 12 historical branches were merged into `main` and deleted; only `main` remains. PR #1 (merged 2026-12-20, deployed same day) fixed the seen-id dedupe window to keep the newest ids in arrival order, locked the send journal so compaction cannot drop concurrent appends, deduplicated the live-claim reader (malformed rows are skipped), and isolated tests from the live state dir. Offline tests: 109. Branch names mentioned below are historical.
 
 ## Files
 
