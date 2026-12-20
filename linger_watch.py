@@ -97,6 +97,8 @@ def inbox_ids():
                 obj = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(obj, dict):
+                continue
             mid = obj.get("message_id")
             if mid:
                 ids.append(str(mid))

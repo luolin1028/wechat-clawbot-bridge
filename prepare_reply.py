@@ -207,6 +207,8 @@ def main():
             pass
         by_id = {}
         for entry in inbox:
+            if not isinstance(entry, dict):
+                continue
             mid = str(entry.get("message_id") or "")
             if mid and mid not in by_id:
                 by_id[mid] = entry

@@ -173,6 +173,30 @@ def identity_alive(ident):
     return True
 
 
+def torn_tail(fd):
+    """True when the file does not end in a newline (a torn last write).
+
+    A half-finished append (ENOSPC, power loss) leaves a fragment without a
+    newline; the next append would be glued onto it and both become one
+    unparseable line that every reader skips. Appenders start a fresh line
+    first, so only the fragment is lost.
+    """
+    try:
+        size = os.fstat(fd).st_size
+        return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+    except OSError:
+        return False
+
+
+def _append_jsonl(f, records):
+    if torn_tail(f.fileno()):
+        f.write("\n")
+    for r in records:
+        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    f.flush()
+    os.fsync(f.fileno())
+
+
 def append_unconfirmed(records):
     """Append loss records, rotating the file once it passes the cap."""
     records = [r for r in records if r]
@@ -184,11 +208,8 @@ def append_unconfirmed(records):
     except OSError:
         pass
     try:
-        with open(UNCONFIRMED, "a", encoding="utf-8") as f:
-            for r in records:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        with open(UNCONFIRMED, "a+", encoding="utf-8") as f:
+            _append_jsonl(f, records)
         return True
     except OSError:
         return False
@@ -315,11 +336,8 @@ def journal_append(records):
     if not records:
         return False
     try:
-        with journal_file("a") as f:
-            for r in records:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        with journal_file("a+") as f:
+            _append_jsonl(f, records)
         return True
     except OSError:
         return False
@@ -335,6 +353,21 @@ def recover_journal(now=None):
     logged, visible loss.
     """
     now = int(time.time() if now is None else now)
+    # Find-and-mark under .state.lock. Senders run concurrently (serve's
+    # trigger_sender has no throttle, plus the worker's own run and the
+    # scheduled media retry); without the lock two runs that start
+    # together both read the same "claimed" record before either writes
+    # "unconfirmed", and the loss is reported twice (two rows in
+    # unconfirmed_sends.jsonl, two WARNINGs) for one missing reply.
+    # journal_append takes the journal's own flock inside this, exactly as
+    # claim_replies does; compaction stays outside.
+    with state_lock():
+        lost = _find_and_mark_lost(now)
+    compact_journal(now)
+    return lost
+
+
+def _find_and_mark_lost(now):
     states = {}
     try:
         with open(JOURNAL) as f:
@@ -346,6 +379,8 @@ def recover_journal(now=None):
                     rec = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(rec, dict):
+                    continue   # would raise and block every sender run
                 key = rec.get("ckey")
                 if key:
                     states[key] = rec
@@ -370,7 +405,6 @@ def recover_journal(now=None):
     if lost:
         journal_append([dict(r, state="unconfirmed", reported_ts=now) for r in lost])
         append_unconfirmed(lost)
-    compact_journal(now)
     return lost
 
 def compact_journal(now=None):
