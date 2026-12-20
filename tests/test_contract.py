@@ -644,7 +644,8 @@ class ServeWritePathTests(unittest.TestCase):
                        ("CURSOR_FILE", "REPLIES_FILE", "STATE_LOCK",
                         "SERVE_LOCK", "CONFIG_FILE", "INBOX_FILE",
                         "PROCESSED_FILE", "ACKED_FILE", "LOG_FILE",
-                        "SENDING_FILE", "SEND_LOG", "SEND_REPLIES")}
+                        "SENDING_FILE", "SEND_LOG", "SEND_REPLIES",
+                        "MEDIA_RETRY_FILE", "TO_REPLY_FILE")}
         # Every test here can log (_with_retry, acquire_serve_lock, slow
         # ack): never let that land in the repo's own bridge.log.
         bridge.LOG_FILE = str(self.tmp / "bridge.log")
@@ -718,6 +719,33 @@ class ServeWritePathTests(unittest.TestCase):
         self.assertEqual(len(saved["seen_ids"]), 1000)
         self.assertNotIn("9", saved["seen_ids"])        # oldest dropped
         self.assertEqual(saved["seen_ids"][-1], "1009")  # newest kept last
+
+    def test_live_claims_shared_and_tolerate_malformed_rows(self):
+        self.bridge.SENDING_FILE = str(self.tmp / "sending.json")
+        self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")
+        now = int(time.time())
+        write(self.tmp / "sending.json", {
+            "live|final|text": {"at": now, "expires_ts": now + 60},
+            "legacy|final|text": {"at": now - 10},          # at + ttl
+            "old|final|text": {"at": now - 900},            # past ttl
+            "gone|final|text": {"at": now, "expires_ts": now - 1},
+            "bad|final|text": {"at": now, "expires_ts": "soon"},
+            "nopipe": {"at": now, "expires_ts": now + 60},
+            "notdict|final|text": 5})
+        # A malformed row used to raise TypeError out of the scan.
+        self.assertEqual(self.bridge._live_claim_mids(now), {"live", "legacy"})
+        self.assertEqual(self.bridge._pending_mids(now), {"live", "legacy"})
+
+    def test_compaction_protects_live_claims_via_shared_helper(self):
+        self.bridge.SENDING_FILE = str(self.tmp / "sending.json")
+        self.bridge.MEDIA_RETRY_FILE = str(self.tmp / "media_retry.jsonl")
+        self.bridge.TO_REPLY_FILE = str(self.tmp / "to_reply.json")
+        now = int(time.time())
+        write(self.tmp / "sending.json", {
+            "m5|final|text": {"at": now, "expires_ts": now + 60},
+            "m6|final|text": {"at": now, "expires_ts": "x"}})
+        write(self.tmp / "to_reply.json", [{"message_id": "m7"}])
+        self.assertEqual(self.bridge._referenced_message_ids(), {"m5", "m7"})
 
     def test_enqueue_ack_batches_one_line_with_count(self):
         self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")

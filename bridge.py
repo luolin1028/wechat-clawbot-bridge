@@ -473,22 +473,40 @@ def _pending_mids(now):
                     pending.add(str(entry["message_id"]))
     except OSError:
         pass
+    pending |= _live_claim_mids(now)
+    return pending
+
+
+def _live_claim_mids(now):
+    """Message ids with an unexpired claim in sending.json.
+
+    Shared by the slow-ack scan and inbox compaction, which each used to
+    carry their own copy of this loop. A claim is live while its
+    expires_ts is in the future; one without expires_ts falls back to
+    at + claim_ttl_secs, the same rule send_state.prune_claims applies.
+    A malformed claim is skipped rather than raising: the old copies let a
+    non-numeric expires_ts escape as TypeError, which silently disabled
+    the slow-ack scan (and inbox compaction) for as long as it stayed.
+    """
+    mids = set()
     try:
         with open(SENDING_FILE, encoding="utf-8") as f:
             sending = json.loads(f.read() or "{}")
     except (OSError, ValueError):
-        sending = {}
-    if isinstance(sending, dict):
-        for key, val in sending.items():
-            if "|" not in key or not isinstance(val, dict):
-                continue
-            try:
-                exp = val.get("expires_ts") or (int(val.get("at") or 0) + 480)
-            except (TypeError, ValueError):
-                continue
-            if exp > now:
-                pending.add(key.split("|", 1)[0])
-    return pending
+        return mids
+    if not isinstance(sending, dict):
+        return mids
+    ttl = _cfg_int("claim_ttl_secs", 480)
+    for key, val in sending.items():
+        if not isinstance(key, str) or "|" not in key or not isinstance(val, dict):
+            continue
+        try:
+            exp = int(val.get("expires_ts") or (int(val.get("at") or 0) + ttl))
+        except (TypeError, ValueError):
+            continue
+        if exp > now:
+            mids.add(key.split("|", 1)[0])
+    return mids
 
 
 def slow_ack_candidates(now=None):
@@ -1583,22 +1601,7 @@ def _referenced_message_ids():
             for e in data:
                 if isinstance(e, dict) and e.get("message_id"):
                     ids.add(str(e["message_id"]))
-    try:
-        with open(SENDING_FILE, encoding="utf-8") as f:
-            sending = json.loads(f.read() or "{}")
-    except (OSError, ValueError):
-        sending = {}
-    if isinstance(sending, dict):
-        now = int(time.time())
-        for k, v in sending.items():
-            if not isinstance(v, dict) or "|" not in k:
-                continue
-            try:
-                exp = v.get("expires_ts") or (int(v.get("at") or 0) + 480)
-            except (TypeError, ValueError):
-                exp = 0
-            if exp > now:
-                ids.add(str(k.split("|", 1)[0]))
+    ids |= _live_claim_mids(int(time.time()))
     return ids
 
 
