@@ -21,7 +21,7 @@
 - worker 回完 linger（闲 1800 秒 / 总共 60 分钟，2026-12-02 起上线测试），跟进消息走热路径；2026-12-06 速度改造：`linger_watch.py` 写 `linger_alive.json` 心跳、hook 有存活 linger 时只做 `prepare_reply.py` 交给它、不再唤醒新 worker、发送与等待合进 `reply_and_linger.py`（单次等 240 秒、循环续跑）。实测有效窗口只有几分钟（worker 执行提前结束、连带杀掉等待子进程），不是 30 分钟；跟进消息热路径实测 17–22 秒
 - 分级上下文（2026-12-06）：`prepare_reply.py` 按硬规则给每条任务标 `tier`：纯打招呼/应答/表情/哈哈、无图片、无任务动词、无指代词才走 `light`，其余一律 `full`。`light` 任务 worker 不读 MEMORY.md 与目标文件、简短回；信息不够时先读需要的再回。注意：运行机启动 worker 时会自动注入站内上下文（MEMORY.md 等），轻量省的是 worker 额外读文件和长推理，不是启动注入本身，别夸大提速效果
 - 发文字、发图/文件/视频（getuploadurl + AES-128-ECB + CDN 上传）
-- 防重复发送：跨进程 `sending.json` 认领 + 发送出口 0/2/3 契约（0 已发、2 确定未发可重试、3 送达未知不重试）
+- 防重复发送：跨进程 `sending.json` 认领 + 发送出口 0/2/3 契约（0 已发、2 确定未发可重试、3 送达未知不重试）；已见消息 ID 按到达顺序保留最新 1000 个做重投去重（2026-12-20 修：旧版集合砍半留随机一半）；发送 journal 压缩与并发追加共用文件锁，压缩不再吞记录（同日修）
 - serve 直接以后台进程跑，由 1 分钟守望 cron 监督（进程没了或 2 分钟没心跳就拉起；2026-12-06 改用此方案——systemd 单元放 `/etc`，机器换机即被清掉），旧 hook 看门狗已停用
 - 超时/认领/重试常量集中在 `bridge_config.json`（`stale_secs` 120、`worker_touch_secs` 60、`serve_heartbeat_secs` 60、`linger_heartbeat_secs` 30；以及 `send_timeout_text_secs` 180、`send_timeout_media_secs` 360、`claim_ttl_secs` 420、`max_claim_ttl_secs` 1800、`media_retry_max_attempts` 3、`media_retry_delay_secs` 90、`log_max_bytes`、`inbox_compact_min_lines`、`images_ttl_days`），`prepare_reply.py`、hook、心跳、发送层共用，不再各写各的
 
@@ -38,7 +38,7 @@
 
 ## 分支历史
 
-以下分支的内容已全部合入 `main`，12 个旧分支已于 2026-12-15 删除，仓库现在只留 `main`。其中 `fix/leftover-issues` 最后一个未合并提交（.gitignore 补 supervisor 锁文件与日志、仓库卫生测试、README 合并状态修正）也在同日合入。以下列表保留作历史记录，方案文档仍在 `docs/` 下。
+以下分支的内容已全部合入 `main`，12 个旧分支已于 2026-12-15 删除，仓库现在只留 `main`。2026-12-20 经 PR #1 合入一轮可靠性优化（seen 去重窗口按到达顺序保留、journal 压缩加锁防并发追加丢失、活跃 claim 读取去重并跳过坏行、测试隔离不再污染真实状态目录），同日部署到运行机，离线测试增至 109 项。其中 `fix/leftover-issues` 最后一个未合并提交（.gitignore 补 supervisor 锁文件与日志、仓库卫生测试、README 合并状态修正）也在同日合入。以下列表保留作历史记录，方案文档仍在 `docs/` 下。
 
 - `feat/ack-status-observability`：即时确认、状态汇报、5s 轮询、抑唤修复、serve 取证。
   方案见 [docs/plan-ack-status-observability.md](docs/plan-ack-status-observability.md)。
@@ -132,7 +132,7 @@ python3 bridge.py maintain   # 归档已处理的 inbox 行到 inbox.old.jsonl�
 - [ ] **Worker 冷启动本身**：打点已有（wake→started 中位数 16 秒，约三分之一超过 40 秒，最长 914 秒）；极简上下文对照和常驻寿命必须在真实运行时测。桥代码降不了 19–108s。
 - [ ] **隔夜第一条**：只有常驻 worker 能覆盖隔夜 8 小时，linger 60 分钟不够。但常驻已决定不做（2026-12-06 用户定：容易出岔子），隔夜第一条只能接受冷启动，即时确认是唯一的缓解。
 
-完整方案、改动位置、风险与回滚，见 [docs/remodel-plan.md](docs/remodel-plan.md)。离线测试：`python3 tests/test_contract.py`。
+完整方案、改动位置、风险与回滚，见 [docs/remodel-plan.md](docs/remodel-plan.md)。离线测试：`python3 tests/test_contract.py`（109 项，2026-12-20）。
 
 ## 约束（帮这个项目请先读）
 
