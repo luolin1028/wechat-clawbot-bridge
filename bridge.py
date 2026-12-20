@@ -322,6 +322,26 @@ def acquire_serve_lock(wait_secs=None):
     except OSError:
         pass
     return fd
+SEEN_MAX = 2000    # in-memory dedupe window grows to this ...
+SEEN_KEEP = 1000   # ... then is cut back to the newest this many ids
+
+
+def remember_seen(seen, mid):
+    """Record mid as seen; return the (possibly pruned) seen dict.
+
+    `seen` is an insertion-ordered dict used as an ordered set. It used to
+    be a set pruned with set(list(seen)[-1000:]): set order is hash order,
+    not arrival order, so each prune kept a random half and could forget
+    the ids that just arrived, which is the one window a re-delivery
+    dedupe exists for. commit_batch likewise saved sorted(seen)[-1000:],
+    the lexicographically largest ids rather than the newest.
+    """
+    seen[mid] = None
+    if len(seen) > SEEN_MAX:
+        seen = dict.fromkeys(list(seen)[-SEEN_KEEP:])
+    return seen
+
+
 def commit_batch(cursor, new_cursor, seen):
     """Advance the cursor and persist state after a fully written batch.
     Returns the cursor to use for the next poll. Keeping this small is the
@@ -330,7 +350,7 @@ def commit_batch(cursor, new_cursor, seen):
     """
     advanced = new_cursor or cursor
     save_cursor({"get_updates_buf": advanced,
-                 "seen_ids": sorted(seen)[-1000:]})
+                 "seen_ids": list(seen)[-SEEN_KEEP:]})   # newest, in order
     return advanced
 def _sd_notify(message):
     """Send a systemd notification datagram; no-op when not under systemd.
@@ -453,22 +473,40 @@ def _pending_mids(now):
                     pending.add(str(entry["message_id"]))
     except OSError:
         pass
+    pending |= _live_claim_mids(now)
+    return pending
+
+
+def _live_claim_mids(now):
+    """Message ids with an unexpired claim in sending.json.
+
+    Shared by the slow-ack scan and inbox compaction, which each used to
+    carry their own copy of this loop. A claim is live while its
+    expires_ts is in the future; one without expires_ts falls back to
+    at + claim_ttl_secs, the same rule send_state.prune_claims applies.
+    A malformed claim is skipped rather than raising: the old copies let a
+    non-numeric expires_ts escape as TypeError, which silently disabled
+    the slow-ack scan (and inbox compaction) for as long as it stayed.
+    """
+    mids = set()
     try:
         with open(SENDING_FILE, encoding="utf-8") as f:
             sending = json.loads(f.read() or "{}")
     except (OSError, ValueError):
-        sending = {}
-    if isinstance(sending, dict):
-        for key, val in sending.items():
-            if "|" not in key or not isinstance(val, dict):
-                continue
-            try:
-                exp = val.get("expires_ts") or (int(val.get("at") or 0) + 480)
-            except (TypeError, ValueError):
-                continue
-            if exp > now:
-                pending.add(key.split("|", 1)[0])
-    return pending
+        return mids
+    if not isinstance(sending, dict):
+        return mids
+    ttl = _cfg_int("claim_ttl_secs", 480)
+    for key, val in sending.items():
+        if not isinstance(key, str) or "|" not in key or not isinstance(val, dict):
+            continue
+        try:
+            exp = int(val.get("expires_ts") or (int(val.get("at") or 0) + ttl))
+        except (TypeError, ValueError):
+            continue
+        if exp > now:
+            mids.add(key.split("|", 1)[0])
+    return mids
 
 
 def slow_ack_candidates(now=None):
@@ -880,7 +918,7 @@ def cmd_serve(args):
         return 1
     state = load_json(CURSOR_FILE, {})
     cursor = state.get("get_updates_buf", "")
-    seen = set(state.get("seen_ids", []))
+    seen = dict.fromkeys(str(x) for x in (state.get("seen_ids") or []))
     lock_fd = acquire_serve_lock()
     if lock_fd is None:
         log("another serve already holds %s; exiting without joining" % SERVE_LOCK)
@@ -966,9 +1004,7 @@ def cmd_serve(args):
                 mid = str(msg.get("message_id", "")) or msg.get("client_id", "")
                 if not mid or mid in seen:
                     continue
-                seen.add(mid)
-                if len(seen) > 2000:
-                    seen = set(list(seen)[-1000:])
+                seen = remember_seen(seen, mid)
                 if not _from_owner(msg, owner):
                     log("ignoring message from non-owner sender")
                     continue
@@ -1015,7 +1051,7 @@ def cmd_serve(args):
                     # the next poll re-delivers this message instead of losing
                     # it silently: a failed write must never look like success.
                     advance_cursor = False
-                    seen.discard(mid)
+                    seen.pop(mid, None)
                     log("inbox write failed for %s; will re-deliver" % mid)
             except Exception:
                 # One malformed message (or one image that blows up in a
@@ -1565,22 +1601,7 @@ def _referenced_message_ids():
             for e in data:
                 if isinstance(e, dict) and e.get("message_id"):
                     ids.add(str(e["message_id"]))
-    try:
-        with open(SENDING_FILE, encoding="utf-8") as f:
-            sending = json.loads(f.read() or "{}")
-    except (OSError, ValueError):
-        sending = {}
-    if isinstance(sending, dict):
-        now = int(time.time())
-        for k, v in sending.items():
-            if not isinstance(v, dict) or "|" not in k:
-                continue
-            try:
-                exp = v.get("expires_ts") or (int(v.get("at") or 0) + 480)
-            except (TypeError, ValueError):
-                exp = 0
-            if exp > now:
-                ids.add(str(k.split("|", 1)[0]))
+    ids |= _live_claim_mids(int(time.time()))
     return ids
 
 

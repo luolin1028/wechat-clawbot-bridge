@@ -644,10 +644,24 @@ class ServeWritePathTests(unittest.TestCase):
                        ("CURSOR_FILE", "REPLIES_FILE", "STATE_LOCK",
                         "SERVE_LOCK", "CONFIG_FILE", "INBOX_FILE",
                         "PROCESSED_FILE", "ACKED_FILE", "LOG_FILE",
-                        "SENDING_FILE", "SEND_LOG", "SEND_REPLIES")}
+                        "SENDING_FILE", "SEND_LOG", "SEND_REPLIES",
+                        "MEDIA_RETRY_FILE", "TO_REPLY_FILE")}
+        # Every test here can log (_with_retry, acquire_serve_lock, slow
+        # ack): never let that land in the repo's own bridge.log.
+        bridge.LOG_FILE = str(self.tmp / "bridge.log")
         bridge._slow_acked.clear()
 
     def tearDown(self):
+        # trigger_sender() Popens children and leaves them for serve's
+        # loop to reap; a test has no loop, so wait for them here (they
+        # were the "subprocess is still running" ResourceWarnings).
+        while self.bridge._sender_children:
+            proc = self.bridge._sender_children.pop()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         for name, value in self._saved.items():
             setattr(self.bridge, name, value)
         self.bridge._slow_acked.clear()
@@ -684,6 +698,54 @@ class ServeWritePathTests(unittest.TestCase):
         self.assertEqual(cursor, "old-buf")
         saved = json.loads(Path(self.bridge.CURSOR_FILE).read_text())
         self.assertEqual(saved["get_updates_buf"], "old-buf")
+
+    def test_remember_seen_prunes_oldest_not_random(self):
+        seen = {}
+        for i in range(self.bridge.SEEN_MAX + 1):
+            seen = self.bridge.remember_seen(seen, "id%05d" % i)
+        ids = list(seen)
+        self.assertEqual(len(ids), self.bridge.SEEN_KEEP)
+        # The newest ids survive, in arrival order; the oldest are gone.
+        newest = ["id%05d" % i for i in range(self.bridge.SEEN_MAX + 1)]
+        self.assertEqual(ids, newest[-self.bridge.SEEN_KEEP:])
+        self.assertNotIn("id00000", seen)
+
+    def test_commit_batch_saves_newest_seen_ids_not_largest(self):
+        self.bridge.CURSOR_FILE = str(self.tmp / "cursor.json")
+        # Arrival order deliberately not sorted: "9" sorts after "10".
+        seen = dict.fromkeys(["9"] + [str(10 + i) for i in range(1000)])
+        self.bridge.commit_batch("c", "c2", seen)
+        saved = json.loads(Path(self.bridge.CURSOR_FILE).read_text())
+        self.assertEqual(len(saved["seen_ids"]), 1000)
+        self.assertNotIn("9", saved["seen_ids"])        # oldest dropped
+        self.assertEqual(saved["seen_ids"][-1], "1009")  # newest kept last
+
+    def test_live_claims_shared_and_tolerate_malformed_rows(self):
+        self.bridge.SENDING_FILE = str(self.tmp / "sending.json")
+        self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")
+        now = int(time.time())
+        write(self.tmp / "sending.json", {
+            "live|final|text": {"at": now, "expires_ts": now + 60},
+            "legacy|final|text": {"at": now - 10},          # at + ttl
+            "old|final|text": {"at": now - 900},            # past ttl
+            "gone|final|text": {"at": now, "expires_ts": now - 1},
+            "bad|final|text": {"at": now, "expires_ts": "soon"},
+            "nopipe": {"at": now, "expires_ts": now + 60},
+            "notdict|final|text": 5})
+        # A malformed row used to raise TypeError out of the scan.
+        self.assertEqual(self.bridge._live_claim_mids(now), {"live", "legacy"})
+        self.assertEqual(self.bridge._pending_mids(now), {"live", "legacy"})
+
+    def test_compaction_protects_live_claims_via_shared_helper(self):
+        self.bridge.SENDING_FILE = str(self.tmp / "sending.json")
+        self.bridge.MEDIA_RETRY_FILE = str(self.tmp / "media_retry.jsonl")
+        self.bridge.TO_REPLY_FILE = str(self.tmp / "to_reply.json")
+        now = int(time.time())
+        write(self.tmp / "sending.json", {
+            "m5|final|text": {"at": now, "expires_ts": now + 60},
+            "m6|final|text": {"at": now, "expires_ts": "x"}})
+        write(self.tmp / "to_reply.json", [{"message_id": "m7"}])
+        self.assertEqual(self.bridge._referenced_message_ids(), {"m5", "m7"})
 
     def test_enqueue_ack_batches_one_line_with_count(self):
         self.bridge.REPLIES_FILE = str(self.tmp / "replies.jsonl")
@@ -1282,6 +1344,67 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertIn("recent", keys)
         self.assertEqual(keys.count("lost"), 1)
 
+    def test_journal_append_waits_out_compaction_and_lands_in_new_file(self):
+        """An append racing a compaction must end up in the replaced file.
+
+        Before the journal lock, an append that landed between the
+        compactor's read and its os.replace went into the old, unlinked
+        inode: the "claimed" record (the only crash evidence) vanished.
+        """
+        import threading
+        self.st.journal_append([{"ckey": "seed", "state": "sent",
+                                 "at": int(time.time())}])
+        done = threading.Event()
+
+        def append():
+            self.st.journal_append([{"ckey": "late", "state": "claimed",
+                                     "at": int(time.time())}])
+            done.set()
+        with self.st.journal_file("r") as f:      # play the compactor
+            f.read()
+            t = threading.Thread(target=append)
+            t.start()
+            self.assertFalse(done.wait(0.3),
+                             "append must wait while the journal is locked")
+            self.st.atomic_write_lines(self.st.JOURNAL,
+                                       [{"ckey": "seed", "state": "sent",
+                                         "at": int(time.time())}])
+        t.join(5)
+        self.assertTrue(done.is_set())
+        keys = [json.loads(l)["ckey"] for l in
+                (self.tmp / "sending_lines.jsonl").read_text().splitlines()]
+        self.assertEqual(keys, ["seed", "late"])
+
+    def test_concurrent_appends_survive_repeated_compaction(self):
+        import threading
+        self.st.JOURNAL_COMPACT_MIN_LINES, saved = 1, self.st.JOURNAL_COMPACT_MIN_LINES
+        self.addCleanup(setattr, self.st, "JOURNAL_COMPACT_MIN_LINES", saved)
+        stop = threading.Event()
+
+        def compactor():
+            while not stop.is_set():
+                self.st.compact_journal()
+
+        def appender(n):
+            for i in range(60):
+                self.assertTrue(self.st.journal_append([{
+                    "ckey": "w%d-%d" % (n, i), "state": "claimed",
+                    "at": int(time.time())}]))
+        c = threading.Thread(target=compactor)
+        c.start()
+        workers = [threading.Thread(target=appender, args=(n,))
+                   for n in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(30)
+        stop.set()
+        c.join(30)
+        keys = {json.loads(l)["ckey"] for l in
+                (self.tmp / "sending_lines.jsonl").read_text().splitlines()}
+        expected = {"w%d-%d" % (n, i) for n in range(4) for i in range(60)}
+        self.assertEqual(expected - keys, set())
+
     def test_media_queue_keeps_rows_queued_during_drain(self):
         # The drain sends without the state lock (a media send can take
         # 420 s), so the bookkeeping path can queue a new line meanwhile.
@@ -1459,15 +1582,21 @@ class IdentityAndProbeTests(unittest.TestCase):
         import send_state  # noqa: E402
         self.bridge = bridge
         self.st = send_state
-        self._saved = {n: getattr(send_state, n) for n in ("UNCONFIRMED",)}
+        self._saved = {n: getattr(send_state, n)
+                       for n in ("UNCONFIRMED", "JOURNAL")}
         self._saved["MEDIA_PROBE"] = bridge.MEDIA_PROBE
+        self._saved["LOG_FILE"] = bridge.LOG_FILE
         send_state.UNCONFIRMED = str(self.tmp / "unconfirmed.jsonl")
+        # recover_journal appends to the journal: the live one is the
+        # crash-forensics log and must never get a test's fake m20 row.
+        send_state.JOURNAL = str(self.tmp / "sending_lines.jsonl")
         bridge.MEDIA_PROBE = str(self.tmp / "probe.jsonl")
+        bridge.LOG_FILE = str(self.tmp / "bridge.log")
 
     def tearDown(self):
         for name, value in self._saved.items():
-            if name == "MEDIA_PROBE":
-                self.bridge.MEDIA_PROBE = value
+            if name in ("MEDIA_PROBE", "LOG_FILE"):
+                setattr(self.bridge, name, value)
             else:
                 setattr(self.st, name, value)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1613,7 +1742,7 @@ class RetryQueueSelfContainedTests(unittest.TestCase):
         old_img = os.path.join(self.bridge.IMAGES_DIR, "m9_0.jpg")
         old_other = os.path.join(self.bridge.IMAGES_DIR, "gone_0.jpg")
         for f in (old_img, old_other):
-            open(f, "wb").write(b"x")
+            Path(f).write_bytes(b"x")
             os.utime(f, (time.time() - 30 * 86400,) * 2)
         write(self.tmp / "to_reply.json",
               [{"message_id": "m9", "image_paths": [old_img]}])
@@ -1666,6 +1795,31 @@ class ServeClockTests(unittest.TestCase):
         src = (REPO / "hooks" / "wechat-clawbot-serve.sh").read_text()
         self.assertIn("hb_epoch > now + 120", src)
         self.assertIn("treating as stale", src)
+
+
+# --- Repo isolation guard ---------------------------------------------------
+# The bridge runs from its own checkout, so the repo directory IS the live
+# state directory (bridge.log, sending_lines.jsonl, replies.jsonl ...).
+# Running the tests on the live box must never touch it. Snapshot the
+# top-level entries before any test and fail the run if one appeared.
+_REPO_SNAPSHOT = None
+
+
+def _repo_entries():
+    return {p.name for p in REPO.iterdir()
+            if p.name not in ("__pycache__", ".git")}
+
+
+def setUpModule():
+    global _REPO_SNAPSHOT
+    _REPO_SNAPSHOT = _repo_entries()
+
+
+def tearDownModule():
+    leaked = sorted(_repo_entries() - (_REPO_SNAPSHOT or set()))
+    if leaked:
+        raise AssertionError(
+            "tests wrote into the repo (live state dir): %s" % ", ".join(leaked))
 
 
 if __name__ == "__main__":

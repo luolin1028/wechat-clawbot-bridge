@@ -263,6 +263,45 @@ def read_lines(path):
         pass
     return out
 
+@contextmanager
+def journal_file(mode):
+    """Open the journal's *current* inode with an exclusive flock on it.
+
+    compact_journal rewrites the journal with os.replace, and senders run
+    concurrently (serve's trigger_sender has no throttle). Without a lock
+    an append that lands between the compactor's read and its rename goes
+    into the old, now unlinked inode and vanishes: a lost "claimed" record
+    is a crash that leaves no trace, a lost outcome record is a false
+    "unconfirmed" report later. .state.lock cannot be used here because
+    journal_append is called both inside it (claim) and outside it
+    (deliver), and flock does not nest.
+
+    Appenders and the compactor take a flock on the journal file itself.
+    An appender that was waiting on the old inode while it was replaced
+    sees the inode change once it gets the lock, and reopens the new file.
+    """
+    while True:
+        f = open(JOURNAL, mode, encoding="utf-8")
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            cur = os.fstat(f.fileno())
+            try:
+                disk = os.stat(JOURNAL)
+                same = (cur.st_ino, cur.st_dev) == (disk.st_ino, disk.st_dev)
+            except FileNotFoundError:
+                same = False
+        except BaseException:
+            f.close()
+            raise
+        if same:
+            break
+        f.close()   # replaced while we waited: retry on the new file
+    try:
+        yield f
+    finally:
+        f.close()   # closing the file releases the flock
+
+
 def journal_append(records):
     """Durably record what was claimed and how each send ended.
 
@@ -276,7 +315,7 @@ def journal_append(records):
     if not records:
         return False
     try:
-        with open(JOURNAL, "a", encoding="utf-8") as f:
+        with journal_file("a") as f:
             for r in records:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
@@ -348,10 +387,16 @@ def compact_journal(now=None):
     """
     now = int(time.time() if now is None else now)
     try:
-        with open(JOURNAL, encoding="utf-8") as f:
-            lines = [ln for ln in f.read().splitlines() if ln.strip()]
+        # Read, filter and replace under the journal's own lock, so no
+        # concurrent journal_append can land in the inode being replaced.
+        with journal_file("r") as f:
+            return _compact_locked(f, now)
     except OSError:
         return False
+
+
+def _compact_locked(f, now):
+    lines = [ln for ln in f.read().splitlines() if ln.strip()]
     if len(lines) < JOURNAL_COMPACT_MIN_LINES:
         return False
     last = {}
@@ -375,14 +420,7 @@ def compact_journal(now=None):
             at = 0
         if now - at <= JOURNAL_MAX_AGE_SECS:
             kept.append(rec)
-    tmp = JOURNAL + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            for rec in kept:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, JOURNAL)
-        return True
-    except OSError:
-        return False
+    # Same fsync-then-rename as every other rewrite; also removes the
+    # .tmp on failure (the old inline copy left it behind).
+    atomic_write_lines(JOURNAL, kept)
+    return True
