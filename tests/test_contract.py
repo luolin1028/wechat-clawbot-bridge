@@ -1295,6 +1295,67 @@ class SendDurabilityTests(unittest.TestCase):
         self.assertIn("recent", keys)
         self.assertEqual(keys.count("lost"), 1)
 
+    def test_journal_append_waits_out_compaction_and_lands_in_new_file(self):
+        """An append racing a compaction must end up in the replaced file.
+
+        Before the journal lock, an append that landed between the
+        compactor's read and its os.replace went into the old, unlinked
+        inode: the "claimed" record (the only crash evidence) vanished.
+        """
+        import threading
+        self.st.journal_append([{"ckey": "seed", "state": "sent",
+                                 "at": int(time.time())}])
+        done = threading.Event()
+
+        def append():
+            self.st.journal_append([{"ckey": "late", "state": "claimed",
+                                     "at": int(time.time())}])
+            done.set()
+        with self.st.journal_file("r") as f:      # play the compactor
+            f.read()
+            t = threading.Thread(target=append)
+            t.start()
+            self.assertFalse(done.wait(0.3),
+                             "append must wait while the journal is locked")
+            self.st.atomic_write_lines(self.st.JOURNAL,
+                                       [{"ckey": "seed", "state": "sent",
+                                         "at": int(time.time())}])
+        t.join(5)
+        self.assertTrue(done.is_set())
+        keys = [json.loads(l)["ckey"] for l in
+                (self.tmp / "sending_lines.jsonl").read_text().splitlines()]
+        self.assertEqual(keys, ["seed", "late"])
+
+    def test_concurrent_appends_survive_repeated_compaction(self):
+        import threading
+        self.st.JOURNAL_COMPACT_MIN_LINES, saved = 1, self.st.JOURNAL_COMPACT_MIN_LINES
+        self.addCleanup(setattr, self.st, "JOURNAL_COMPACT_MIN_LINES", saved)
+        stop = threading.Event()
+
+        def compactor():
+            while not stop.is_set():
+                self.st.compact_journal()
+
+        def appender(n):
+            for i in range(60):
+                self.assertTrue(self.st.journal_append([{
+                    "ckey": "w%d-%d" % (n, i), "state": "claimed",
+                    "at": int(time.time())}]))
+        c = threading.Thread(target=compactor)
+        c.start()
+        workers = [threading.Thread(target=appender, args=(n,))
+                   for n in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(30)
+        stop.set()
+        c.join(30)
+        keys = {json.loads(l)["ckey"] for l in
+                (self.tmp / "sending_lines.jsonl").read_text().splitlines()}
+        expected = {"w%d-%d" % (n, i) for n in range(4) for i in range(60)}
+        self.assertEqual(expected - keys, set())
+
     def test_media_queue_keeps_rows_queued_during_drain(self):
         # The drain sends without the state lock (a media send can take
         # 420 s), so the bookkeeping path can queue a new line meanwhile.
